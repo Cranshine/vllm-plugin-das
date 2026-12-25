@@ -87,6 +87,39 @@ def _has_native_mtp_prefix(spec):
     )
 
 
+def _validate_dmtp_draft_layout(num_steps, scored_slots, num_query_per_req,
+                                mtp_t1_input_slot):
+    """Validate the configured K and DFlash2 scored slots before GPU setup."""
+    steps = int(num_steps)
+    if not 2 <= steps <= 7:
+        raise ValueError(
+            f"Qwen4 DMTP supports 2..7 speculative tokens, got {steps}"
+        )
+    query_len = int(num_query_per_req)
+    needed = steps - 1
+    if len(scored_slots) < needed:
+        raise ValueError(
+            f"Qwen4 DMTP needs at least {needed} scored_query_slots for "
+            f"K={steps}, got {len(scored_slots)}"
+        )
+    selected = []
+    for raw_slot in list(scored_slots)[:needed]:
+        slot = int(raw_slot)
+        if not 0 <= slot < query_len:
+            raise ValueError(
+                f"Qwen4 DMTP scored_query_slot {slot} is outside the query "
+                f"layout [0, {query_len}) for K={steps}"
+            )
+        selected.append(slot)
+    mtp_slot = int(mtp_t1_input_slot)
+    if not 0 <= mtp_slot < query_len:
+        raise ValueError(
+            f"Qwen4 DMTP mtp_t1_input_slot {mtp_slot} is outside the query "
+            f"layout [0, {query_len})"
+        )
+    return tuple(selected)
+
+
 def _patch_dmtp_prefix_dependency():
     from functools import wraps
 
@@ -1258,8 +1291,12 @@ def _patch_dflash2_model_and_speculator() -> None:
             # Support flexible num_speculative_tokens k in [2..7]:
             # Stage 1 Native MTP predicts T1 (1 token), Stage 2 DFlash2 predicts
             # the remaining (k - 1) tokens from the first (k - 1) scored slots.
-            want_dflash_steps = max(1, self.num_speculative_steps - 1)
-            self._scored_slots = full_scored_slots[:want_dflash_steps]
+            self._scored_slots = list(_validate_dmtp_draft_layout(
+                self.num_speculative_steps,
+                full_scored_slots,
+                self.num_query_per_req,
+                self._mtp_slot,
+            ))
             self._num_dflash_steps = len(self._scored_slots)
             self._slot_idx_tensor = torch.tensor(
                 self._scored_slots, dtype=torch.long, device=device
