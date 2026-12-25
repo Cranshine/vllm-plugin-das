@@ -44,6 +44,18 @@ class HybridPrefillAsyncScheduler(AsyncScheduler):
                     for m in managers)
             and not any(g.host_resident for g in groups)
         )
+        if (self._das_local_hybrid
+                and not getattr(self.scheduler_config,
+                                "scheduler_reserve_full_isl", True)):
+            # Prefix retentions pin cached blocks until their consumer finishes.
+            # Without full-sequence reservation, a failed first-chunk allocation
+            # breaks the native waiting loop before those unrelated pins can be
+            # released, so the queue can stall forever with no running request.
+            # Reject the unsupported combination before any request is admitted.
+            raise ValueError(
+                "HybridPrefillAsyncScheduler requires scheduler_reserve_full_isl=True "
+                "(do not pass --no-scheduler-reserve-full-isl with local hybrid cache)"
+            )
         if self._das_local_hybrid:
             self.kv_cache_manager.allocate_slots = self._das_allocate_slots
 

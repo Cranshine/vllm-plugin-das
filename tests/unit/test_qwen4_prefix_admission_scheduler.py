@@ -4,6 +4,9 @@ Full runtime scheduler replay is separate: these tests cover reference ownership
 admission guards, fallback layouts, and cancellation using minimal cache doubles.
 """
 import ast
+import os
+import time
+from copy import copy
 from pathlib import Path
 from types import SimpleNamespace as NS
 from collections import deque
@@ -36,12 +39,15 @@ class Pool:
 
 
 class Base:
-    def __init__(self, manager, connector=None):
+    def __init__(self, manager, connector=None, scheduler_reserve_full_isl=True):
         self.kv_cache_manager = manager
         self.connector = connector
         self.running = []
         self.waiting = deque()
         self.requests = {}
+        self.scheduler_config = NS(
+            scheduler_reserve_full_isl=scheduler_reserve_full_isl
+        )
         self.vllm_config = NS(num_lookahead_tokens=3)
         self.num_spec_tokens = 3
         self.max_model_len = 1048576
@@ -63,7 +69,16 @@ def cls():
     # Execute the exact production class body, substituting only its external
     # dependencies. No algorithm is copied into this test.
     tree.body = [node for node in tree.body if isinstance(node, ast.ClassDef)]
-    ns = {"AsyncScheduler": Base, "MambaSpec": FakeMambaSpec}
+    ns = {
+        "AsyncScheduler": Base,
+        "MambaSpec": FakeMambaSpec,
+        "os": os,
+        "time": time,
+        "copy": copy,
+        "_spans": False,
+        "_front": lambda *args, **kwargs: None,
+        "_key": lambda *args: b"",
+    }
     exec(compile(tree, str(path), "exec"), ns)
     return ns["HybridPrefillAsyncScheduler"]
 
@@ -186,6 +201,16 @@ def test_rejected_allocation_keeps_prefix_reference(cls):
     s.add_request(request())
     assert m.allocate_slots(s.requests["r"], 64, full_sequence_must_fit=True) is None
     assert b.ref_cnt == 1 and "r" in s._das_prefix_retentions
+
+
+def test_rejects_scheduler_reserve_full_isl_off_for_local_hybrid(cls):
+    with pytest.raises(ValueError, match="scheduler_reserve_full_isl"):
+        cls(manager(), scheduler_reserve_full_isl=False)
+
+
+def test_reserve_off_does_not_change_native_layout(cls):
+    s = cls(manager(), connector=object(), scheduler_reserve_full_isl=False)
+    assert not s._das_local_hybrid
 
 
 @pytest.mark.parametrize("throttle", [False, True])
