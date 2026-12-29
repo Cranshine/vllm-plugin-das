@@ -111,6 +111,16 @@ class HcuCTHTPrepareAndFinalize(DeepEPHTPrepareAndFinalize):
 
         def receive():
             x, scale, meta, ids, weights = receiver()
+            try:
+                from hcu_vllm_das.qwen4.deepep_auto import trace_ht_receive
+
+                trace_ht_receive(
+                    int(a1.shape[0]),
+                    int(x.shape[0]),
+                    int(topk_ids.shape[1]),
+                )
+            except Exception:
+                pass
             if isinstance(meta, FixedHTInt8ExpertTokens):
                 return x, scale, meta, ids, weights
             q, scale = _quantize_ht_rows(x)
@@ -246,6 +256,12 @@ class HcuCTLLPrepareAndFinalize(DeepEPLLPrepareAndFinalize):
             self.buffer.clean_low_latency_buffer(
                 self.max_tokens_per_rank, a1.shape[1], num_experts,
                 quant_group_size=0, num_topk=ids.shape[1])
+            try:
+                from hcu_vllm_das.qwen4.deepep_auto import trace_clean_hit
+
+                trace_clean_hit(a1.device)
+            except Exception:
+                pass
         received, counts, handle, _, hook = self.buffer.low_latency_dispatch(
             a1, ids, weights, self.max_tokens_per_rank, num_experts,
             quant_type=0 if self.preserve_agrs_quantization else 1,

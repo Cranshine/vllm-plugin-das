@@ -48,6 +48,58 @@ def _trace_log(message: str, *args: object) -> None:
 
     if os.environ.get("VLLM_HCU_DEEPEP_AUTO_TRACE", "0") == "1":
         logger.warning(message, *args)
+
+
+_TRACE_CLEAN_COUNTER = None
+_TRACE_HT_SEEN: set[tuple[int, int, int]] = set()
+
+
+def trace_clean_hit(device: object = None) -> None:
+    """Device-side counter incremented by the LL cleanup block.
+
+    Called inside the cleanup block so ``add_`` is captured into FULL graphs
+    and replayed with the real cleanup.  The execute_model trace wrapper reads
+    the counter delta after each step.
+    """
+
+    if os.environ.get("VLLM_HCU_DEEPEP_AUTO_TRACE", "0") != "1":
+        return
+    import torch
+
+    global _TRACE_CLEAN_COUNTER
+    if _TRACE_CLEAN_COUNTER is None:
+        _TRACE_CLEAN_COUNTER = torch.zeros(
+            1, dtype=torch.int64, device=device
+        )
+    _TRACE_CLEAN_COUNTER.add_(1)
+
+
+def _trace_clean_total() -> int:
+    if _TRACE_CLEAN_COUNTER is None:
+        return 0
+    try:
+        return int(_TRACE_CLEAN_COUNTER.item())
+    except Exception:
+        return -1
+
+
+def trace_ht_receive(
+    sender_rows: int, recv_rows: int, topk: int
+) -> None:
+    """Deduplicated HT send/receive row evidence for memory budgeting."""
+
+    if os.environ.get("VLLM_HCU_DEEPEP_AUTO_TRACE", "0") != "1":
+        return
+    key = (int(sender_rows), int(recv_rows), int(topk))
+    if key in _TRACE_HT_SEEN:
+        return
+    _TRACE_HT_SEEN.add(key)
+    _trace_log(
+        "DeepEP auto HT rows: sender_rows=%d recv_rows=%d topk=%d",
+        sender_rows,
+        recv_rows,
+        topk,
+    )
 _HOOK_REPORT: dict[str, object] = {
     "qsa_phase": False,
     "runner_dummy": 0,
@@ -397,7 +449,7 @@ def _auto_manager():
                 raise RuntimeError(
                     "DeepEP LL failed to size a positive RDMA buffer"
                 )
-            return {
+            result = {
                 "group": self.cpu_group,
                 "num_nvl_bytes": max(_HT_NVL_BUFFER_BYTES, ll_nvl_bytes),
                 "num_rdma_bytes": max(ht_rdma_bytes, int(ll_rdma_bytes)),
@@ -410,6 +462,16 @@ def _auto_manager():
                     getattr(self, "support_fault_tolerance", False)
                 ),
             }
+            _trace_log(
+                "DeepEP auto buffer rank=%s nvl=%.2fGiB rdma=%.2fGiB "
+                "qps=%s max_tokens_per_dp_rank=%s",
+                getattr(self, "rank", None),
+                result["num_nvl_bytes"] / float(1 << 30),
+                result["num_rdma_bytes"] / float(1 << 30),
+                result["num_qps_per_rank"],
+                max_num_tokens_per_dp_rank,
+            )
+            return result
 
     _auto_manager_cls = DeepEPAutoAll2AllManager
     return _auto_manager_cls
@@ -832,11 +894,18 @@ def choose_deepep_auto_low_latency(
     setattr(ctx, "_hcu_deepep_auto_low_latency", bool(result))
     setattr(ctx, "_hcu_deepep_auto_mode", effective_mode_name)
     setattr(ctx, "deepep_auto_use_low_latency", bool(result))
+    trace_spec = getattr(vllm_config, "speculative_config", None)
+    trace_parallel = getattr(vllm_config, "parallel_config", None)
     _trace_log(
-        "DeepEP auto delegate=%s mode=%s tokens=%s",
+        "DeepEP auto delegate=%s mode=%s raw_mode=%s tokens=%s "
+        "spec=%s:%s dp_rank=%s",
         "LL" if result else "HT",
         effective_mode_name,
+        mode_name,
         num_tokens,
+        getattr(trace_spec, "method", None),
+        getattr(trace_spec, "num_speculative_tokens", None),
+        getattr(trace_parallel, "data_parallel_rank", None),
     )
     logger.debug(
         "DeepEP auto delegate=%s mode=%s",
@@ -1264,6 +1333,130 @@ def _patch_cudagraph_capture() -> None:
     _HOOK_REPORT["cudagraph_capture"] = True
 
 
+def _patch_step_trace() -> None:
+    """Per-step trace-only instrumentation for GPU correctness evidence."""
+
+    candidates = (
+        "vllm.v1.worker.gpu.model_runner",
+        "vllm.v1.worker.gpu_model_runner",
+    )
+    for module_name in candidates:
+        try:
+            module = __import__(module_name, fromlist=["GPUModelRunner"])
+        except Exception:
+            continue
+        original_dispatch = getattr(module, "dispatch_cg_and_sync_dp", None)
+        if original_dispatch is not None and not getattr(
+            original_dispatch, "_hcu_trace_patched", False
+        ):
+            dispatch_signature = inspect.signature(original_dispatch)
+
+            @functools.wraps(original_dispatch)
+            def dispatch_trace_wrapper(
+                *args,
+                _original=original_dispatch,
+                _signature=dispatch_signature,
+                **kwargs,
+            ):
+                bound = _signature.bind(*args, **kwargs)
+                bound.apply_defaults()
+                desc, sync = _original(*args, **kwargs)
+                if os.environ.get("VLLM_HCU_DEEPEP_AUTO_TRACE", "0") == "1":
+                    caller = inspect.currentframe().f_back
+                    runner = (
+                        caller.f_locals.get("self") if caller is not None else None
+                    )
+                    cfg = getattr(runner, "vllm_config", None)
+                    spec = getattr(cfg, "speculative_config", None)
+                    model = getattr(runner, "model", None)
+                    dummy = (
+                        caller.f_locals.get("dummy_run")
+                        if caller is not None
+                        else None
+                    )
+                    profile = (
+                        caller.f_locals.get("is_profile")
+                        if caller is not None
+                        else None
+                    )
+                    _trace_log(
+                        "DeepEP auto dp_step rank=%s/%s runner=%s model=%s "
+                        "spec=%s:%s dummy=%s profile=%s raw_tokens=%s "
+                        "reqs=%s uniform=%s -> mode=%s synced_tokens=%s "
+                        "synced_reqs=%s eager=%s",
+                        bound.arguments.get("dp_rank"),
+                        bound.arguments.get("dp_size"),
+                        type(runner).__name__,
+                        type(model).__name__,
+                        getattr(spec, "method", None),
+                        getattr(spec, "num_speculative_tokens", None),
+                        dummy,
+                        profile,
+                        bound.arguments.get("num_tokens"),
+                        bound.arguments.get("num_reqs"),
+                        bound.arguments.get("uniform_token_count"),
+                        getattr(desc.cg_mode, "name", desc.cg_mode),
+                        getattr(desc, "num_tokens", None),
+                        getattr(desc, "num_reqs", None),
+                        getattr(sync, "eager", None),
+                    )
+                return desc, sync
+
+            dispatch_trace_wrapper._hcu_trace_patched = True  # type: ignore[attr-defined]
+            module.dispatch_cg_and_sync_dp = dispatch_trace_wrapper
+
+        runner_cls = getattr(module, "GPUModelRunner", None)
+        original_execute = (
+            getattr(runner_cls, "execute_model", None)
+            if runner_cls is not None
+            else None
+        )
+        if original_execute is not None and not getattr(
+            original_execute, "_hcu_trace_patched", False
+        ):
+
+            @functools.wraps(original_execute)
+            def execute_trace_wrapper(
+                self, *args, _original=original_execute, **kwargs
+            ):
+                before = _trace_clean_total()
+                result = _original(self, *args, **kwargs)
+                after = _trace_clean_total()
+                if os.environ.get("VLLM_HCU_DEEPEP_AUTO_TRACE", "0") == "1":
+                    cfg = getattr(self, "vllm_config", None)
+                    spec = getattr(cfg, "speculative_config", None)
+                    try:
+                        import torch
+
+                        alloc = torch.cuda.max_memory_allocated() / float(
+                            1 << 30
+                        )
+                        reserved = torch.cuda.max_memory_reserved() / float(
+                            1 << 30
+                        )
+                    except Exception:
+                        alloc = -1.0
+                        reserved = -1.0
+                    _trace_log(
+                        "DeepEP auto step_end runner=%s model=%s spec=%s:%s "
+                        "dummy=%s clean_delta=%d clean_total=%d "
+                        "max_alloc=%.2fGiB max_reserved=%.2fGiB",
+                        type(self).__name__,
+                        type(getattr(self, "model", None)).__name__,
+                        getattr(spec, "method", None),
+                        getattr(spec, "num_speculative_tokens", None),
+                        kwargs.get("dummy_run"),
+                        after - before,
+                        after,
+                        alloc,
+                        reserved,
+                    )
+                return result
+
+            execute_trace_wrapper._hcu_trace_patched = True  # type: ignore[attr-defined]
+            runner_cls.execute_model = execute_trace_wrapper
+
+
 def deep_auto_hook_report() -> dict[str, object]:
     """Snapshot of the installed Qwen4/runner hooks (for auto init logging)."""
 
@@ -1285,6 +1478,7 @@ def install_deepep_auto() -> None:
         _patch_qsa_phase_metadata()
         _patch_runner_dummy_phase()
         _patch_cudagraph_capture()
+        _patch_step_trace()
         _trace_log("DeepEP auto hooks: %s", deep_auto_hook_report())
         _installed = True
 
