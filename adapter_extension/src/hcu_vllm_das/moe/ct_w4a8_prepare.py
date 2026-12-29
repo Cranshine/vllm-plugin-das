@@ -199,6 +199,10 @@ class HcuCTLLPrepareAndFinalize(DeepEPLLPrepareAndFinalize):
                  preserve_agrs_quantization=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.reset_before_dispatch = reset_before_dispatch
+        # DeepEP auto shares this LL buffer with HT; clean once per forward
+        # (claimed through the current ForwardContext) before the first LL
+        # dispatch, instead of adding an EP barrier per MoE layer.
+        self._auto_clean_low_latency_buffer = False
         self.preserve_agrs_quantization = preserve_agrs_quantization
 
     def prepare_async(self, a1, topk_weights, topk_ids, num_experts, expert_map,
@@ -229,7 +233,14 @@ class HcuCTLLPrepareAndFinalize(DeepEPLLPrepareAndFinalize):
             a1 = a1 * topk_weights.to(a1.dtype)
             weights = torch.ones_like(topk_weights)
         ids = topk_ids if self.global_to_physical is None else self.global_to_physical[topk_ids]
-        if self.reset_before_dispatch:
+        clean_before_dispatch = self.reset_before_dispatch
+        if not clean_before_dispatch and getattr(
+            self, "_auto_clean_low_latency_buffer", False
+        ):
+            from hcu_vllm_das.qwen4.deepep_auto import claim_ll_buffer_cleanup
+
+            clean_before_dispatch = claim_ll_buffer_cleanup(self.buffer)
+        if clean_before_dispatch:
             # Emit even when the previous Python call used the same layout:
             # graph replay may transition between different captured layouts.
             self.buffer.clean_low_latency_buffer(

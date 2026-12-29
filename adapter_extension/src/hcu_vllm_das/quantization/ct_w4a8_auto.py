@@ -25,6 +25,7 @@ from ..moe.ct_w4a8_runtime import (
 from ..qwen4.deepep_auto import (
     AUTO_BACKEND,
     choose_deepep_auto_low_latency,
+    validate_auto_graph_mode,
 )
 from .ct_w4a8_weights import PackedCTWeights
 
@@ -76,6 +77,18 @@ class HcuCTW4A8AutoMoEMethod(FusedMoEMethodBase):
         self._config = config
         self._backend = AUTO_BACKEND
         self._capacity = moe.max_num_tokens
+        # Decode-side capacity: old 0.28.1 auto allocated LL with
+        # max_num_seqs * (1 + num_speculative_tokens), not the prefill budget.
+        try:
+            scheduler = config.scheduler_config
+            spec = getattr(config, "speculative_config", None)
+            num_spec = int(getattr(spec, "num_speculative_tokens", 0) or 0)
+            ll_decode_capacity = int(scheduler.max_num_seqs) * (1 + num_spec)
+            self._ll_capacity = max(
+                1, min(int(self._capacity), ll_decode_capacity)
+            )
+        except Exception:
+            self._ll_capacity = int(self._capacity)
         self._packed = None
         self._failed = False
         self._ll_kernel = None
@@ -84,6 +97,11 @@ class HcuCTW4A8AutoMoEMethod(FusedMoEMethodBase):
         # Build both delegate families; validate every provider used by HT or LL.
         validate_ops(self._ops, "deepep_low_latency", moe.swiglu_limit)
         validate_ops(self._ops, "deepep_high_throughput", moe.swiglu_limit)
+
+    @property
+    def topk_indices_dtype(self):
+        # Both current Core DeepEP HT/LL prepare delegates require int64 IDs.
+        return torch.int64
 
     def maybe_roundup_sizes(
         self,
@@ -162,6 +180,7 @@ class HcuCTW4A8AutoMoEMethod(FusedMoEMethodBase):
         ht_moe.moe_parallel_config = copy.copy(self.moe.moe_parallel_config)
         ll_moe.moe_parallel_config.all2all_backend = "deepep_low_latency"
         ht_moe.moe_parallel_config.all2all_backend = "deepep_high_throughput"
+        ll_moe.max_num_tokens = self._ll_capacity
         return ll_moe, ht_moe
 
     def process_weights_after_loading(self, layer):
@@ -173,6 +192,7 @@ class HcuCTW4A8AutoMoEMethod(FusedMoEMethodBase):
                 "CT W4A8 auto is uninitialized or failed; restart worker"
             )
         validate_topology(self._config, self.moe)
+        validate_auto_graph_mode(self._config)
         if (
             self._backend != self.moe.moe_parallel_config.all2all_backend
             or self._capacity != self.moe.max_num_tokens
@@ -207,6 +227,33 @@ class HcuCTW4A8AutoMoEMethod(FusedMoEMethodBase):
                 routing_tables,
                 config=self._config,
             )
+            from vllm.model_executor.layers.fused_moe.all2all_utils import (
+                get_ep_all2all_manager,
+            )
+
+            manager = get_ep_all2all_manager()
+            if not getattr(manager, "is_deepep_auto_manager", False):
+                raise RuntimeError(
+                    "DeepEP auto requires the HCU DeepEPAutoAll2AllManager"
+                )
+            ll_buffer = getattr(ll_prepare, "buffer", None)
+            ht_buffer = getattr(ht_prepare, "buffer", None)
+            if ll_buffer is None or ht_buffer is None or ll_buffer is not ht_buffer:
+                raise RuntimeError(
+                    "DeepEP auto HT/LL prepares must share the same buffered "
+                    "handle from DeepEPAutoAll2AllManager"
+                )
+            for delegate in (ll_prepare, ht_prepare):
+                dtype = delegate.topk_indices_dtype()
+                if dtype not in (None, torch.int64):
+                    raise RuntimeError(
+                        "DeepEP auto expects int64 top-k IDs, got "
+                        f"{dtype!r} from {type(delegate).__name__}"
+                    )
+            # Shared-buffer HT->LL hygiene: the LL adapter cleans once per
+            # ForwardContext (captured into the FULL replay graph), mirroring
+            # old vllm_hcu auto.
+            ll_prepare._auto_clean_low_latency_buffer = True
             # Pack once with the N32 view (LL masked path).  The HT contiguous
             # path consumes the original packed INT8 storage from the layer
             # parameters, which aliases the same bytes.
@@ -236,6 +283,13 @@ class HcuCTW4A8AutoMoEMethod(FusedMoEMethodBase):
             configure(ht_experts, self._config, ht_moe, ht_prepare)
             self._ll_kernel = mk.FusedMoEKernel(ll_prepare, ll_experts)
             self._ht_kernel = mk.FusedMoEKernel(ht_prepare, ht_experts)
+            if not (
+                self._ll_kernel.output_is_reduced()
+                and self._ht_kernel.output_is_reduced()
+            ):
+                raise RuntimeError(
+                    "DeepEP auto HT/LL kernels must both report reduced output"
+                )
             # Keep the historical attribute present for generic inspection;
             # apply() selects the live per-forward kernel explicitly.
             self.moe_kernel = self._ll_kernel
@@ -262,6 +316,13 @@ class HcuCTW4A8AutoMoEMethod(FusedMoEMethodBase):
         if x.shape[0] > self._capacity:
             raise ValueError("CT W4A8 auto input exceeds checked token capacity")
         use_low_latency = choose_deepep_auto_low_latency(self._config)
+        if use_low_latency and x.shape[0] > self._ll_capacity:
+            raise ValueError(
+                "CT W4A8 auto decode batch exceeds checked LL capacity "
+                f"({x.shape[0]} > {self._ll_capacity})"
+            )
+        if topk_ids.dtype != torch.int64:
+            topk_ids = topk_ids.to(torch.int64)
         kernel = self._ll_kernel if use_low_latency else self._ht_kernel
         return kernel.apply(
             hidden_states=x,

@@ -20,6 +20,7 @@ import functools
 import logging
 import os
 import threading
+from contextvars import ContextVar
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -32,6 +33,9 @@ _MARKER_KEY = "deepep_auto"
 _install_lock = threading.Lock()
 _installed = False
 _auto_manager_cls = None
+_DUMMY_PHASE: ContextVar[str | None] = ContextVar(
+    "hcu_deepep_auto_dummy_phase", default=None
+)
 
 # Old vllm_hcu framework constants (0.28.1 reference).
 _HT_NVL_BUFFER_BYTES = 1_000_000_000
@@ -55,12 +59,17 @@ def marker_from_config(vllm_config: object | None) -> bool:
             vllm_config = None
     if vllm_config is not None:
         additional = getattr(vllm_config, "additional_config", None)
-        if isinstance(additional, dict):
+        if isinstance(additional, dict) and additional:
             hcu = additional.get("hcu")
             if isinstance(hcu, dict) and hcu.get(_MARKER_KEY) is True:
                 return True
             if additional.get(_MARKER_KEY) is True:
                 return True
+            # An explicit non-empty configuration without the marker wins over
+            # a stale process-wide env marker (e.g. a second engine).
+            return False
+        # A worker-serialized config may omit additional_config entirely; keep
+        # the child-process env marker as the fallback only for that case.
     return os.environ.get(_MARKER_ENV) == "1"
 
 
@@ -86,8 +95,32 @@ def _mark_args(args: object) -> None:
     os.environ[_MARKER_ENV] = "1"
 
 
+def _auto_ll_capacity(args: object) -> int | None:
+    """Decode-side LL capacity (old 0.28.1 auto bound)."""
+
+    max_num_seqs = getattr(args, "max_num_seqs", None)
+    if max_num_seqs is None:
+        return None
+    spec = getattr(args, "speculative_config", None)
+    num_spec = 0
+    if isinstance(spec, dict):
+        num_spec = spec.get("num_speculative_tokens", 0) or 0
+    elif spec is not None:
+        num_spec = getattr(spec, "num_speculative_tokens", 0) or 0
+    try:
+        return max(1, int(max_num_seqs) * (1 + int(num_spec)))
+    except (TypeError, ValueError):
+        return None
+
+
 def _normalize_graph_policy(args: object) -> None:
-    """Narrow dynamic auto graphs to FULL_DECODE_ONLY (HT is eager)."""
+    """Narrow dynamic auto graphs to FULL_DECODE_ONLY (HT is eager).
+
+    Also bound FULL graph buckets by the decode-side LL capacity.  The old
+    auto allocated LL with ``max_num_seqs * (1 + num_speculative_tokens)``;
+    capturing a FULL bucket larger than that would exceed the checked LL
+    receive capacity.
+    """
 
     try:
         dp_size = int(getattr(args, "data_parallel_size", 1) or 1)
@@ -105,6 +138,14 @@ def _normalize_graph_policy(args: object) -> None:
             compilation.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
         elif mode == CUDAGraphMode.PIECEWISE:
             compilation.cudagraph_mode = CUDAGraphMode.NONE
+        ll_capacity = _auto_ll_capacity(args)
+        sizes = getattr(compilation, "cudagraph_capture_sizes", None)
+        if ll_capacity and sizes:
+            filtered = [int(size) for size in sizes if int(size) <= ll_capacity]
+            if filtered:
+                compilation.cudagraph_capture_sizes = filtered
+                if hasattr(compilation, "max_cudagraph_capture_size"):
+                    compilation.max_cudagraph_capture_size = max(filtered)
     except Exception as exc:  # pragma: no cover - defensive at engine-args boundary
         logger.warning("DeepEP auto graph policy normalization skipped: %s", exc)
 
@@ -112,15 +153,28 @@ def _normalize_graph_policy(args: object) -> None:
 def _normalize_engine_args(args: object) -> bool:
     """Map CLI-facing deepep_auto to upstream LL + HCU sidecar marker."""
 
-    if getattr(args, "all2all_backend", None) != AUTO_BACKEND:
-        return False
-    try:
-        setattr(args, "all2all_backend", UPSTREAM_BACKEND)
-    except Exception:
-        return False
-    _mark_args(args)
-    _normalize_graph_policy(args)
-    return True
+    normalized = False
+    if getattr(args, "all2all_backend", None) == AUTO_BACKEND:
+        try:
+            setattr(args, "all2all_backend", UPSTREAM_BACKEND)
+        except Exception:
+            return False
+        _mark_args(args)
+        normalized = True
+    # Re-apply graph policy from the per-engine marker on later
+    # create_engine_config calls even though backend is already LL by then.
+    additional = getattr(args, "additional_config", None)
+    marked = isinstance(additional, dict) and (
+        additional.get(_MARKER_KEY) is True
+        or (
+            isinstance(additional.get("hcu"), dict)
+            and additional["hcu"].get(_MARKER_KEY) is True
+        )
+    )
+    if marked:
+        _normalize_graph_policy(args)
+        normalized = True
+    return normalized
 
 
 # ---------------------------------------------------------------------------
@@ -265,16 +319,42 @@ def _attention_phase(attn_metadata: object) -> tuple[bool, bool, bool]:
     found = False
     has_prefill = False
     has_decode = False
+    active_tokens = 0
     for meta in _iter_attention_metadata(attn_metadata, set()):
-        num_prefills = getattr(meta, "num_prefills", None)
-        if num_prefills is None:
-            continue
-        found = True
-        try:
-            if int(num_prefills) > 0:
+        # vLLM 0.33 CommonAttentionMetadata carries an explicit per-request
+        # is_prefilling bool tensor.  Qwen4 QSA metadata drops it, so the
+        # Qwen4 activation patch attaches it back to the built metadata; GDN
+        # metadata also carries num_prefills/num_decodes.
+        is_prefilling = getattr(meta, "is_prefilling", None)
+        if is_prefilling is not None:
+            found = True
+            try:
+                values = (
+                    is_prefilling.tolist()
+                    if hasattr(is_prefilling, "tolist")
+                    else list(is_prefilling)
+                )
+            except Exception:
+                values = []
+            if any(bool(value) for value in values):
                 has_prefill = True
+            elif values:
+                has_decode = True
+        try:
+            active_tokens = max(
+                active_tokens,
+                int(getattr(meta, "num_actual_tokens", 0) or 0),
+            )
         except (TypeError, ValueError):
-            has_prefill = True
+            pass
+        num_prefills = getattr(meta, "num_prefills", None)
+        if num_prefills is not None:
+            found = True
+            try:
+                if int(num_prefills) > 0:
+                    has_prefill = True
+            except (TypeError, ValueError):
+                has_prefill = True
         num_decodes = getattr(meta, "num_decodes", None)
         num_spec_decodes = getattr(meta, "num_spec_decodes", None)
         for value in (num_decodes, num_spec_decodes):
@@ -284,22 +364,44 @@ def _attention_phase(attn_metadata: object) -> tuple[bool, bool, bool]:
                         has_decode = True
                 except (TypeError, ValueError):
                     pass
-    return found, has_prefill, bool(found and not has_prefill and has_decode)
+    pure_decode = bool(
+        found and not has_prefill and (has_decode or active_tokens > 0)
+    )
+    return found, has_prefill, pure_decode
 
 
 def _local_phase(ctx: object) -> tuple[bool, bool]:
     """Return (active, pure_decode) local evidence."""
 
+    dummy_phase = _DUMMY_PHASE.get()
+    if dummy_phase is not None:
+        # Runner-authored dummy/profile contract (old v2 runner semantics):
+        # uniform decode dummy -> LL; profile/non-uniform dummy -> HT.
+        return True, dummy_phase == "decode"
     attn = getattr(ctx, "attn_metadata", None)
     found, has_prefill, pure_decode = _attention_phase(attn)
     if found:
         active = has_prefill or pure_decode
-        return active, pure_decode
+        if active:
+            return True, pure_decode
+        descriptor = getattr(ctx, "batch_descriptor", None)
+        num_tokens = getattr(descriptor, "num_tokens", None)
+        if num_tokens is not None:
+            try:
+                if int(num_tokens) > 0:
+                    # Found but all-zero metadata on a padded/dummy batch:
+                    # uniform batches are decode dummies (old v2 runner
+                    # uniform_decode contract); non-uniform ones stay HT.
+                    return True, bool(getattr(descriptor, "uniform", False))
+            except (TypeError, ValueError):
+                pass
+        return False, False
     descriptor = getattr(ctx, "batch_descriptor", None)
     num_tokens = getattr(descriptor, "num_tokens", None)
     if num_tokens is not None:
         try:
-            return int(num_tokens) > 0, False
+            if int(num_tokens) > 0:
+                return True, bool(getattr(descriptor, "uniform", False))
         except (TypeError, ValueError):
             pass
     return False, False
@@ -319,40 +421,44 @@ def _dp_phase_sync(
         dp_size = 1
     if dp_size <= 1:
         return bool(local_active and local_decode)
-    try:
-        import torch
-        import torch.distributed as dist
-        from vllm.distributed.parallel_state import get_dp_group
+    # DP2 must fail closed: a local fallback here can make one rank enter LL
+    # while the peer enters HT (or waits in all_reduce), which deadlocks the
+    # next DeepEP collective.  Never catch and continue.
+    import torch
+    import torch.distributed as dist
+    from vllm.distributed.parallel_state import get_dp_group
 
-        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
-            # Capture must not issue a collective; the caller uses the graph
-            # mode / attention metadata contract for capture forwards.
-            return bool(local_active and local_decode)
-        dp_group = get_dp_group()
-        device = dp_group.device
-        process_group = dp_group.device_group
-        if bool(
-            getattr(parallel, "disable_nccl_for_dp_synchronization", False)
-        ):
-            device = "cpu"
-            process_group = dp_group.cpu_group
-        evidence = torch.tensor(
-            [int(local_active), int(local_active and local_decode)],
-            dtype=torch.int32,
-            device=device,
-        )
-        dist.all_reduce(evidence, group=process_group)
-        active_ranks, decode_ranks = (
-            int(v) for v in evidence.cpu().tolist()
-        )
-        return active_ranks > 0 and decode_ranks == active_ranks
-    except Exception:
-        logger.warning(
-            "DeepEP auto DP phase synchronization unavailable; "
-            "falling back to local phase evidence",
-            exc_info=True,
-        )
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        # Capture must not issue a collective; the graph/phase contract above
+        # decides.  This path is only reachable for a non-FULL capture; the
+        # final graph policy rejects unsupported capture modes.
         return bool(local_active and local_decode)
+    dp_group = get_dp_group()
+    if dp_group is None:
+        raise RuntimeError(
+            "DeepEP auto DP2 phase synchronization requires a DP group"
+        )
+    device = dp_group.device
+    process_group = dp_group.device_group
+    if bool(getattr(parallel, "disable_nccl_for_dp_synchronization", False)):
+        device = "cpu"
+        process_group = dp_group.cpu_group
+    evidence = torch.tensor(
+        [int(local_active), int(local_active and local_decode)],
+        dtype=torch.int32,
+        device=device,
+    )
+    dist.all_reduce(evidence, group=process_group)
+    active_ranks, decode_ranks = (int(v) for v in evidence.cpu().tolist())
+    return active_ranks > 0 and decode_ranks == active_ranks
+
+
+def _get_forward_context_or_raise(ctx: object):
+    if ctx is None:
+        raise RuntimeError(
+            "DeepEP auto phase selection requires a live forward context"
+        )
+    return ctx
 
 
 def choose_deepep_auto_low_latency(vllm_config: object | None = None) -> bool:
@@ -363,14 +469,9 @@ def choose_deepep_auto_low_latency(vllm_config: object | None = None) -> bool:
     forward observe the same mode (and only one DP phase reduction runs).
     """
 
-    try:
-        from vllm.forward_context import get_forward_context
+    from vllm.forward_context import get_forward_context
 
-        ctx = get_forward_context()
-    except Exception:
-        return False
-    if ctx is None:
-        return False
+    ctx = _get_forward_context_or_raise(get_forward_context())
     cached = getattr(ctx, "_hcu_deepep_auto_low_latency", None)
     if cached is not None:
         return bool(cached)
@@ -385,8 +486,14 @@ def choose_deepep_auto_low_latency(vllm_config: object | None = None) -> bool:
     mode_name = getattr(mode, "name", str(mode))
     if mode_name in ("FULL", "FULL_DECODE_ONLY"):
         result = True
-    elif mode_name == "PIECEWISE":
-        result = False
+    elif mode_name in ("PIECEWISE", "FULL_AND_PIECEWISE"):
+        # Unsupported capture contract: dynamic auto must be normalized to
+        # FULL_DECODE_ONLY or NONE before model initialization.  Keeping this
+        # fail-closed prevents HT from being captured as PIECEWISE.
+        raise RuntimeError(
+            "DeepEP auto does not support PIECEWISE capture; "
+            "use --compilation-config with FULL_DECODE_ONLY or NONE"
+        )
     else:
         local_active, local_decode = _local_phase(ctx)
         result = _dp_phase_sync(vllm_config, local_active, local_decode)
@@ -401,6 +508,56 @@ def choose_deepep_auto_low_latency(vllm_config: object | None = None) -> bool:
         mode_name,
     )
     return bool(result)
+
+
+def validate_auto_graph_mode(vllm_config: object) -> object:
+    """Final graph contract check at model/kernel construction."""
+
+    compilation = getattr(vllm_config, "compilation_config", None)
+    mode = getattr(compilation, "cudagraph_mode", None)
+    try:
+        from vllm.config.compilation import CUDAGraphMode
+
+        if isinstance(mode, str):
+            mode = CUDAGraphMode[mode]
+        allowed = (CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.NONE)
+    except Exception:
+        allowed = ("FULL_DECODE_ONLY", "NONE")
+    if mode not in allowed:
+        raise ValueError(
+            "DeepEP auto requires the final cudagraph mode to be "
+            f"FULL_DECODE_ONLY or NONE, got {mode!r}; refusing to capture "
+            "HT or a mixed graph under LL"
+        )
+    return mode
+
+
+def claim_ll_buffer_cleanup(buffer: object) -> bool:
+    """True only for the first LL dispatch on this buffer in this forward.
+
+    Shared HT/LL buffers can contain HT leftovers.  Clean once per forward
+    (captured into a FULL graph when capturing), not once per MoE layer.
+    """
+
+    try:
+        from vllm.forward_context import (
+            get_forward_context,
+            is_forward_context_available,
+        )
+    except Exception:
+        return True
+    if not is_forward_context_available():
+        return True
+    context = get_forward_context()
+    cleaned = getattr(context, "_hcu_deepep_ll_cleaned_buffers", None)
+    if cleaned is None:
+        cleaned = set()
+        context._hcu_deepep_ll_cleaned_buffers = cleaned
+    key = id(buffer)
+    if key in cleaned:
+        return False
+    cleaned.add(key)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -521,40 +678,112 @@ def _patch_communicator() -> None:
         return
 
     @functools.wraps(original_init)
-    def init(
-        self,
-        cpu_group,
-        device=None,
-        device_group=None,
-        unique_name="",
-        global_ranks=None,
-        global_world_size=None,
-        tcp_store_group=None,
-        use_all2all=False,
-    ):
-        original_init(
-            self,
-            cpu_group,
-            device=device,
-            device_group=device_group,
-            unique_name=unique_name,
-            global_ranks=global_ranks,
-            global_world_size=global_world_size,
-            tcp_store_group=tcp_store_group,
-            use_all2all=use_all2all,
-        )
+    def init(self, *args, **kwargs):
+        # Forward the exact ABI unchanged for non-auto paths (no extra
+        # keyword arguments even when the backend is not DeepEP auto).
+        original_init(self, *args, **kwargs)
         if not marker_from_config(None):
             return
         if not getattr(self, "use_all2all", False):
             return
         if getattr(self, "all2all_manager", None) is None:
             return
-        self.all2all_manager = new_auto_manager(
-            self.cpu_group, tcp_store_group
-        )
+        tcp_store_group = kwargs.get("tcp_store_group")
+        if tcp_store_group is None and len(args) > 6:
+            tcp_store_group = args[6]
+        self.all2all_manager = new_auto_manager(self.cpu_group, tcp_store_group)
 
     init._hcu_deepep_auto_patched = True  # type: ignore[attr-defined]
     CudaCommunicator.__init__ = init
+
+
+def _patch_qsa_phase_metadata() -> None:
+    """Preserve CommonAttentionMetadata.is_prefilling on Qwen4 QSA metadata.
+
+    The stock Qwen4 QSA builder keeps only four fields and drops the explicit
+    is_prefilling vector.  GDN metadata has num_prefills/num_decodes, but the
+    QSA layers need the explicit per-request phase for short-prefill/spec
+    decode disambiguation and for dummy decode batches.
+    """
+
+    try:
+        from hcu_vllm_das.qwen4.compat033_qsa import Qwen4ExpQSAMetadataBuilder
+    except Exception:
+        return
+    original_build = Qwen4ExpQSAMetadataBuilder.build
+    if not getattr(original_build, "_hcu_phase_patched", False):
+
+        @functools.wraps(original_build)
+        def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+            metadata = original_build(
+                self,
+                common_prefix_len,
+                common_attn_metadata,
+                fast_build=fast_build,
+            )
+            is_prefilling = getattr(
+                common_attn_metadata, "is_prefilling", None
+            )
+            if is_prefilling is not None:
+                try:
+                    setattr(metadata, "is_prefilling", is_prefilling)
+                except Exception:
+                    pass
+            return metadata
+
+        build._hcu_phase_patched = True  # type: ignore[attr-defined]
+        Qwen4ExpQSAMetadataBuilder.build = build
+
+    original_update = Qwen4ExpQSAMetadataBuilder.update_block_table
+    if not getattr(original_update, "_hcu_phase_patched", False):
+
+        @functools.wraps(original_update)
+        def update_block_table(self, metadata, blk_table, slot_mapping):
+            is_prefilling = getattr(metadata, "is_prefilling", None)
+            updated = original_update(self, metadata, blk_table, slot_mapping)
+            if is_prefilling is not None:
+                try:
+                    setattr(updated, "is_prefilling", is_prefilling)
+                except Exception:
+                    pass
+            return updated
+
+        update_block_table._hcu_phase_patched = True  # type: ignore[attr-defined]
+        Qwen4ExpQSAMetadataBuilder.update_block_table = update_block_table
+
+
+def _patch_runner_dummy_phase() -> None:
+    """Inject dummy/profile phase evidence around GPUModelRunner._dummy_run."""
+
+    candidates = (
+        ("vllm.v1.worker.gpu.model_runner", "GPUModelRunner"),
+        ("vllm.v1.worker.gpu_model_runner", "GPUModelRunner"),
+    )
+    for module_name, class_name in candidates:
+        try:
+            module = __import__(module_name, fromlist=[class_name])
+            runner_cls = getattr(module, class_name)
+        except Exception:
+            continue
+        original = getattr(runner_cls, "_dummy_run", None)
+        if original is None or getattr(original, "_hcu_phase_patched", False):
+            continue
+
+        @functools.wraps(original)
+        def dummy_run(self, *args, _original=original, **kwargs):
+            uniform_decode = bool(kwargs.get("uniform_decode", False))
+            is_profile = bool(kwargs.get("is_profile", False))
+            # Profile runs and non-uniform dummies always contribute HT
+            # (prefill) evidence; only real uniform decode dummies are LL.
+            phase = "decode" if (uniform_decode and not is_profile) else "prefill"
+            token = _DUMMY_PHASE.set(phase)
+            try:
+                return _original(self, *args, **kwargs)
+            finally:
+                _DUMMY_PHASE.reset(token)
+
+        dummy_run._hcu_phase_patched = True  # type: ignore[attr-defined]
+        runner_cls._dummy_run = dummy_run
 
 
 def install_deepep_auto() -> None:
@@ -567,6 +796,8 @@ def install_deepep_auto() -> None:
         _patch_engine_args()
         _patch_moe_parallel_config()
         _patch_communicator()
+        _patch_qsa_phase_metadata()
+        _patch_runner_dummy_phase()
         _installed = True
 
 
@@ -574,8 +805,10 @@ __all__ = [
     "AUTO_BACKEND",
     "UPSTREAM_BACKEND",
     "auto_requested",
+    "claim_ll_buffer_cleanup",
     "choose_deepep_auto_low_latency",
     "install_deepep_auto",
     "marker_from_config",
     "new_auto_manager",
+    "validate_auto_graph_mode",
 ]

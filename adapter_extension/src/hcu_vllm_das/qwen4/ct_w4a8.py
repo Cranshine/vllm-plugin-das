@@ -150,12 +150,17 @@ class Qwen4CTW4A8Config(CompressedTensorsConfig):
                 or moe.experts_per_token != 8
                 or moe.moe_backend != "deep_gemm"
                 or parallel.enable_eplb
+                or getattr(config.parallel_config, "enable_dbo", False)
+                or int(getattr(config.parallel_config, "ubatch_size", 1) or 1) > 1
+                or getattr(moe, "apply_router_weight_on_input", False)
+                or getattr(moe, "use_deferred_moe_finalize", False)
                 or os.environ.get("HCU_QWEN4_CT_DEEPEP_LL") == "1"
                 or os.environ.get("HCU_QWEN4_CT_DEEPEP_HT") == "1"
             ):
                 raise ValueError(
                     "Qwen4 CT deepep_auto is restricted to graph-enabled TP1 "
-                    "DP2 EP2 linear DeepGEMM on the verified W4A8 geometry"
+                    "DP2 EP2 linear DeepGEMM on the verified W4A8 geometry "
+                    "without DBO/ubatching/EPLB/deferred-finalize"
                 )
             validate_topology(config, moe)
             return HcuCTW4A8AutoMoEMethod(
