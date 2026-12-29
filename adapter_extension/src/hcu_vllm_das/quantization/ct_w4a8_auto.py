@@ -1,0 +1,278 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Qwen4 CT W4A8 DeepEP auto: HT for prefill/mixed, LL for pure decode.
+
+The two complete DeepEP/DeepGEMM kernels are built once (HT contiguous and
+LL masked) and share the same HCU DeepEP auto buffer.  The per-forward
+delegate is selected by :func:`choose_deepep_auto_low_latency`; the method
+itself does not depend on DeepEP internals beyond the existing prepare/expert
+interfaces ("DeepEP provides interfaces only").
+"""
+
+from __future__ import annotations
+
+import copy
+
+import torch
+from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase
+from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
+
+from ..moe.ct_w4a8_runtime import (
+    get_ops,
+    make_experts,
+    make_prepare,
+    validate_ops,
+)
+from ..qwen4.deepep_auto import (
+    AUTO_BACKEND,
+    choose_deepep_auto_low_latency,
+)
+from .ct_w4a8_weights import PackedCTWeights
+
+
+class HcuCTW4A8AutoMoEMethod(FusedMoEMethodBase):
+    """Build both CT DeepEP delegates and choose HT/LL per forward."""
+
+    def __init__(self, weight, activation, moe, config):
+        super().__init__(moe)
+        from .ct_w4a8 import _schema
+
+        if not _schema(weight, activation):
+            raise ValueError(
+                "HCU CT W4A8 requires symmetric static channel INT4 and "
+                "dynamic token INT8"
+            )
+        if (
+            moe.moe_backend != "deep_gemm"
+            or moe.has_bias
+            or moe.in_dtype != torch.bfloat16
+            or not moe.is_act_and_mul
+            or getattr(moe.activation, "value", moe.activation) != "silu"
+        ):
+            raise ValueError(
+                "HCU CT W4A8 requires BF16 gated SiLU, DeepGEMM and no "
+                "expert bias"
+            )
+        if moe.swiglu_alpha not in (None, 1.0) or moe.swiglu_beta not in (
+            None,
+            0.0,
+        ):
+            raise ValueError("HCU CT W4A8 requires standard SwiGLU alpha/beta")
+        from vllm.config import get_current_vllm_config_or_none
+
+        from ..qwen4.deepep_auto import marker_from_config
+
+        config_now = get_current_vllm_config_or_none()
+        marker = marker_from_config(config_now) or marker_from_config(config)
+        parallel = moe.moe_parallel_config
+        if (
+            parallel.all2all_backend != AUTO_BACKEND
+            or not parallel.use_ep
+            or not marker
+        ):
+            raise ValueError(
+                "HcuCTW4A8AutoMoEMethod requires deepep_auto with EP and the "
+                "HCU deepep_auto marker"
+            )
+        self._config = config
+        self._backend = AUTO_BACKEND
+        self._capacity = moe.max_num_tokens
+        self._packed = None
+        self._failed = False
+        self._ll_kernel = None
+        self._ht_kernel = None
+        self._ops = get_ops()
+        # Build both delegate families; validate every provider used by HT or LL.
+        validate_ops(self._ops, "deepep_low_latency", moe.swiglu_limit)
+        validate_ops(self._ops, "deepep_high_throughput", moe.swiglu_limit)
+
+    def maybe_roundup_sizes(
+        self,
+        hidden_size,
+        intermediate_size_per_partition,
+        act_dtype,
+        moe_parallel_config,
+    ):
+        if hidden_size % 512 or intermediate_size_per_partition % 256:
+            raise ValueError(
+                "HIPC requires H%512==0 and I%256==0; implicit padding is "
+                "unsupported"
+            )
+        from ..moe.ct_w4a8_prepare import HcuCTLLPrepareAndFinalize
+
+        if hidden_size not in HcuCTLLPrepareAndFinalize.SUPPORTED_HIDDEN_SIZES:
+            raise ValueError("HCU DeepEP LL does not support this hidden size")
+        return hidden_size, intermediate_size_per_partition
+
+    @property
+    def supports_eplb(self):
+        # Static deployment slots are validated by the existing method; dynamic
+        # EPLB cannot move the two pre-built HIPC layouts safely.
+        return False
+
+    def create_weights(
+        self,
+        layer,
+        num_experts,
+        hidden_size,
+        intermediate_size_per_partition,
+        params_dtype,
+        **extra_weight_attrs,
+    ):
+        if self._packed is not None:
+            raise RuntimeError("CT W4A8 parameters already created")
+        self._packed = PackedCTWeights(
+            layer,
+            num_experts,
+            hidden_size,
+            intermediate_size_per_partition,
+            extra_weight_attrs.get("weight_loader"),
+        )
+        extras = {
+            k: v
+            for k, v in extra_weight_attrs.items()
+            if k not in ("weight_loader", "is_transposed", "quant_method")
+        }
+        from vllm.model_executor.utils import set_weight_attrs
+
+        for parameter in layer.parameters(recurse=False):
+            set_weight_attrs(parameter, extras)
+
+    def get_fused_moe_quant_config(self, layer):
+        if self.moe_quant_config is not None:
+            return self.moe_quant_config
+        if self._packed is None or self._packed.scales is None:
+            return None
+        return FusedMoEQuantConfig.make(
+            torch.int8,
+            per_act_token_quant=True,
+            per_out_ch_quant=False,
+            block_shape=None,
+            weight_dtype="int4",
+            w1_scale=self._packed.scales[0],
+            w2_scale=self._packed.scales[1],
+            gemm1_clamp_limit=self.moe.swiglu_limit,
+        )
+
+    def _plan_parallel(self) -> tuple[object, object]:
+        """Return (ll_moe, ht_moe) shallow copies with fixed delegate backend."""
+
+        ll_moe = copy.copy(self.moe)
+        ht_moe = copy.copy(self.moe)
+        ll_moe.moe_parallel_config = copy.copy(self.moe.moe_parallel_config)
+        ht_moe.moe_parallel_config = copy.copy(self.moe.moe_parallel_config)
+        ll_moe.moe_parallel_config.all2all_backend = "deepep_low_latency"
+        ht_moe.moe_parallel_config.all2all_backend = "deepep_high_throughput"
+        return ll_moe, ht_moe
+
+    def process_weights_after_loading(self, layer):
+        from .ct_w4a8 import validate_topology
+        import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+
+        if self._packed is None or self._failed:
+            raise RuntimeError(
+                "CT W4A8 auto is uninitialized or failed; restart worker"
+            )
+        validate_topology(self._config, self.moe)
+        if (
+            self._backend != self.moe.moe_parallel_config.all2all_backend
+            or self._capacity != self.moe.max_num_tokens
+        ):
+            raise RuntimeError(
+                "CT W4A8 auto backend/capacity changed after construction"
+            )
+        if self._ll_kernel is not None and self._ht_kernel is not None:
+            return
+        if self._packed.state == "ready":
+            raise RuntimeError(
+                "CT W4A8 auto weights are packed but the dual kernels are "
+                "missing; restart worker"
+            )
+        ll_moe, ht_moe = self._plan_parallel()
+        routing_tables = layer._expert_routing_tables()
+        descriptor = FusedMoEQuantConfig.make(
+            torch.int8,
+            per_act_token_quant=True,
+            weight_dtype="int4",
+        )
+        try:
+            ll_prepare = make_prepare(
+                ll_moe,
+                descriptor,
+                routing_tables,
+                config=self._config,
+            )
+            ht_prepare = make_prepare(
+                ht_moe,
+                descriptor,
+                routing_tables,
+                config=self._config,
+            )
+            # Pack once with the N32 view (LL masked path).  The HT contiguous
+            # path consumes the original packed INT8 storage from the layer
+            # parameters, which aliases the same bytes.
+            self._packed.pack(self._ops.pack, self._ops.view_n32)
+            self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+            raw_weights = (
+                layer.w13_weight_packed,
+                layer.w2_weight_packed,
+            )
+            ll_experts = make_experts(
+                ll_moe,
+                self.moe_quant_config,
+                self._packed.weights,
+                self._ops,
+                ll_prepare,
+            )
+            ht_experts = make_experts(
+                ht_moe,
+                self.moe_quant_config,
+                raw_weights,
+                self._ops,
+                ht_prepare,
+            )
+            from ..hy4_expert_gather import configure
+
+            configure(ll_experts, self._config, ll_moe, ll_prepare)
+            configure(ht_experts, self._config, ht_moe, ht_prepare)
+            self._ll_kernel = mk.FusedMoEKernel(ll_prepare, ll_experts)
+            self._ht_kernel = mk.FusedMoEKernel(ht_prepare, ht_experts)
+            # Keep the historical attribute present for generic inspection;
+            # apply() selects the live per-forward kernel explicitly.
+            self.moe_kernel = self._ll_kernel
+        except BaseException:
+            self._failed = True
+            raise
+
+    def apply(
+        self,
+        layer,
+        x,
+        topk_weights,
+        topk_ids,
+        shared_experts,
+        shared_experts_input,
+    ):
+        if (
+            self._failed
+            or self._ll_kernel is None
+            or self._ht_kernel is None
+            or self._packed.state != "ready"
+        ):
+            raise RuntimeError("CT W4A8 auto weights/kernel are not ready")
+        if x.shape[0] > self._capacity:
+            raise ValueError("CT W4A8 auto input exceeds checked token capacity")
+        use_low_latency = choose_deepep_auto_low_latency(self._config)
+        kernel = self._ll_kernel if use_low_latency else self._ht_kernel
+        return kernel.apply(
+            hidden_states=x,
+            w1=layer.w13_weight_packed,
+            w2=layer.w2_weight_packed,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=layer.activation,
+            global_num_experts=layer.global_num_experts,
+            expert_map=layer.expert_map,
+            apply_router_weight_on_input=layer.apply_router_weight_on_input,
+            shared_experts=shared_experts,
+            shared_experts_input=shared_experts_input,
+        )

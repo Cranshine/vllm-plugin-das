@@ -169,6 +169,9 @@ def activate(context):
             register_quantization_config(NAME)(Qwen4CTW4A8Config)
             from ..qwen4_dmtp import install_qwen4_dmtp
             install_qwen4_dmtp()
+            from .deepep_auto import install_deepep_auto
+
+            install_deepep_auto()
             _active = True
             check_health()
             from .ht_worker_defaults import install_worker_defaults

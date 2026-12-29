@@ -131,13 +131,40 @@ class Qwen4CTW4A8Config(CompressedTensorsConfig):
                 # for those layers (DMTp) while main experts stay on W4A8.
                 return super().get_quant_method(layer, prefix)
             raise ValueError(f"Qwen4 CT experts require uniform channel INT4/token INT8: {prefix}: {schemes}")
+        config = get_current_vllm_config_or_none()
+        moe = layer.moe_config
+        parallel = moe.moe_parallel_config
+        if parallel.all2all_backend == "deepep_auto":
+            from ..quantization.ct_w4a8 import validate_topology
+            from ..quantization.ct_w4a8_auto import HcuCTW4A8AutoMoEMethod
+
+            if (
+                config is None
+                or config.model_config.enforce_eager
+                or config.parallel_config.expert_placement_strategy != "linear"
+                or (parallel.tp_size, parallel.dp_size, parallel.ep_size)
+                != (1, 2, 2)
+                or moe.hidden_dim != 2048
+                or moe.intermediate_size != 512
+                or moe.num_experts != 256
+                or moe.experts_per_token != 8
+                or moe.moe_backend != "deep_gemm"
+                or parallel.enable_eplb
+                or os.environ.get("HCU_QWEN4_CT_DEEPEP_LL") == "1"
+                or os.environ.get("HCU_QWEN4_CT_DEEPEP_HT") == "1"
+            ):
+                raise ValueError(
+                    "Qwen4 CT deepep_auto is restricted to graph-enabled TP1 "
+                    "DP2 EP2 linear DeepGEMM on the verified W4A8 geometry"
+                )
+            validate_topology(config, moe)
+            return HcuCTW4A8AutoMoEMethod(
+                schemes[0]["weights"], schemes[0]["input_activations"], moe, config
+            )
         if os.environ.get("HCU_QWEN4_CT_DEEPEP_LL") == "1":
             from ..quantization.ct_w4a8 import validate_topology
             from ..quantization.ct_w4a8_method import HcuCTW4A8MoEMethod
 
-            config = get_current_vllm_config_or_none()
-            moe = layer.moe_config
-            parallel = moe.moe_parallel_config
             if (config is None or config.model_config.enforce_eager
                     or config.parallel_config.expert_placement_strategy != "linear"
                     or parallel.all2all_backend != "deepep_low_latency"
