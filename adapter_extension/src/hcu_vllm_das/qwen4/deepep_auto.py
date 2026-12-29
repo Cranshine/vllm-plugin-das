@@ -40,6 +40,9 @@ _DUMMY_PHASE: ContextVar[str | None] = ContextVar(
 _HOOK_REPORT: dict[str, object] = {
     "qsa_phase": False,
     "runner_dummy": 0,
+    "qsa_build_hits": 0,
+    "qsa_update_hits": 0,
+    "runner_dummy_hits": 0,
 }
 
 # Old vllm_hcu framework constants (0.28.1 reference).
@@ -365,7 +368,9 @@ def _attention_phase(attn_metadata: object) -> tuple[bool, bool, bool]:
         try:
             meta_active = int(getattr(meta, "num_actual_tokens", 0) or 0) > 0
         except (TypeError, ValueError):
-            meta_active = True
+            # Unreadable token counts are unknown, never positive decode
+            # evidence.
+            meta_active = None
         recognized = False
         meta_unknown = False
         # vLLM 0.33 CommonAttentionMetadata carries an explicit per-request
@@ -387,12 +392,14 @@ def _attention_phase(attn_metadata: object) -> tuple[bool, bool, bool]:
                 recognized = True
                 if any(bool(value) for value in values):
                     has_prefill = True
-                elif meta_active:
+                elif meta_active is True:
                     # Positive decode evidence: explicit is_prefilling all
                     # false for an active batch.  Do not infer this from token
                     # count alone when the tensor is unreadable/empty.
                     has_decode = True
-            elif meta_active:
+                elif meta_active is None:
+                    meta_unknown = True
+            elif meta_active is not False:
                 meta_unknown = True
         num_prefills = getattr(meta, "num_prefills", None)
         num_decodes = getattr(meta, "num_decodes", None)
@@ -423,11 +430,15 @@ def _attention_phase(attn_metadata: object) -> tuple[bool, bool, bool]:
                         pass
             if decode_positive:
                 has_decode = True
-            if meta_active and not prefill_positive and not decode_positive:
+            if (
+                meta_active is not False
+                and not prefill_positive
+                and not decode_positive
+            ):
                 # Counts are all zero while tokens exist: insufficient phase
                 # evidence, not a pure decode vote.
                 meta_unknown = True
-        if meta_active and not recognized:
+        if meta_active is not False and not recognized:
             meta_unknown = True
         if meta_unknown:
             has_unknown_active = True
@@ -522,6 +533,19 @@ def _dp_phase_sync(
         raise RuntimeError(
             "DeepEP auto DP2 phase synchronization requires a DP group"
         )
+    actual_dp_size = getattr(dp_group, "world_size", None)
+    if actual_dp_size is None:
+        try:
+            actual_dp_size = dp_group.cpu_group.size()
+        except Exception as exc:
+            raise RuntimeError(
+                "DeepEP auto cannot determine the actual DP group size"
+            ) from exc
+    if int(actual_dp_size) != dp_size:
+        raise RuntimeError(
+            "DeepEP auto DP group size disagrees with parallel_config: "
+            f"group={actual_dp_size}, config={dp_size}"
+        )
     device = dp_group.device
     process_group = dp_group.device_group
     if bool(getattr(parallel, "disable_nccl_for_dp_synchronization", False)):
@@ -531,27 +555,38 @@ def _dp_phase_sync(
         raise RuntimeError(
             "DeepEP auto DP phase synchronization has no process group"
         )
+    local_tokens = int(local_tokens or 0)
+    over_ll = int(
+        ll_capacity is not None and local_tokens > int(ll_capacity)
+    )
+    over_ht = int(
+        ht_capacity is not None and local_tokens > int(ht_capacity)
+    )
+    # SUM is intentional for the first two columns (rank counts) and for the
+    # over-limit flags.  Never SUM raw token counts: that would compare the
+    # DP-wide sum against a per-rank capacity.
     evidence = torch.tensor(
         [
             int(local_active),
             int(local_active and local_decode),
-            int(local_tokens or 0),
+            over_ll,
+            over_ht,
         ],
         dtype=torch.int32,
         device=device,
     )
     dist.all_reduce(evidence, group=process_group)
-    active_ranks, decode_ranks, max_tokens = (
+    active_ranks, decode_ranks, over_ll_ranks, over_ht_ranks = (
         int(v) for v in evidence.cpu().tolist()
     )
-    if ht_capacity is not None and max_tokens > int(ht_capacity):
+    if over_ht_ranks > 0:
         # Every rank observes the same max after all_reduce, so all ranks
         # fail together rather than one rank exiting before/after dispatch.
         raise RuntimeError(
             "DeepEP auto group token capacity exceeded: "
-            f"max_tokens={max_tokens} > HT capacity={ht_capacity}"
+            f"{over_ht_ranks} rank(s) exceed HT capacity={ht_capacity}"
         )
-    if ll_capacity is not None and max_tokens > int(ll_capacity):
+    if over_ll_ranks > 0:
         # Group-consistent fallback: if any rank's active batch is too large
         # for the decode-side LL buffer, all ranks use HT (or fail above if
         # also over HT capacity) instead of one rank raising alone.
@@ -584,9 +619,6 @@ def choose_deepep_auto_low_latency(
     from vllm.forward_context import get_forward_context
 
     ctx = _get_forward_context_or_raise(get_forward_context())
-    cached = getattr(ctx, "_hcu_deepep_auto_low_latency", None)
-    if cached is not None:
-        return bool(cached)
     if vllm_config is None:
         from vllm.config import get_current_vllm_config_or_none
 
@@ -595,7 +627,23 @@ def choose_deepep_auto_low_latency(
         raise RuntimeError(
             "DeepEP auto phase selection requires the current VllmConfig"
         )
+    if ll_capacity is None:
+        try:
+            ll_capacity = auto_ll_capacity_from_config(vllm_config)
+        except Exception:
+            ll_capacity = None
+    if ht_capacity is None:
+        ht_capacity = getattr(
+            getattr(vllm_config, "scheduler_config", None),
+            "max_num_batched_tokens",
+            None,
+        )
     mode = getattr(ctx, "cudagraph_runtime_mode", None)
+    if mode is None:
+        raise RuntimeError(
+            "DeepEP auto requires an explicit cudagraph runtime mode; "
+            "ForwardContext.cudagraph_runtime_mode is missing"
+        )
     mode_name = getattr(mode, "name", str(mode))
     if mode_name not in (
         "FULL",
@@ -603,11 +651,26 @@ def choose_deepep_auto_low_latency(
         "PIECEWISE",
         "FULL_AND_PIECEWISE",
         "NONE",
-        "None",
     ):
         raise RuntimeError(
             f"DeepEP auto does not recognize cudagraph runtime mode {mode!r}"
         )
+    cached = getattr(ctx, "_hcu_deepep_auto_low_latency", None)
+    if cached is not None:
+        # Validate the cached decision's capacity contract for this layer too;
+        # do not blindly return a mode cached by an earlier layer/call.
+        if num_tokens is not None:
+            if ht_capacity is not None and int(num_tokens) > int(ht_capacity):
+                raise RuntimeError(
+                    "DeepEP auto cached decision exceeds HT capacity: "
+                    f"{num_tokens} > {ht_capacity}"
+                )
+            if bool(cached) and ll_capacity is not None and int(num_tokens) > int(ll_capacity):
+                raise RuntimeError(
+                    "DeepEP auto cached LL decision exceeds LL capacity: "
+                    f"{num_tokens} > {ll_capacity}"
+                )
+        return bool(cached)
     if mode_name in ("FULL", "FULL_DECODE_ONLY"):
         # The 0.33 V2 runner synchronizes cudagraph_mode across DP ranks by
         # taking the minimum (dp_utils._run_ar/_post_process_cudagraph_mode and
@@ -929,10 +992,13 @@ def _patch_qsa_phase_metadata() -> None:
                 common_attn_metadata, "is_prefilling", None
             )
             if is_prefilling is not None:
-                try:
-                    setattr(metadata, "is_prefilling", is_prefilling)
-                except Exception:
-                    pass
+                # Qwen4ExpQSAMetadata is a writable dataclass; failure to
+                # attach explicit phase evidence must not be silently ignored.
+                setattr(metadata, "is_prefilling", is_prefilling)
+                hits = int(_HOOK_REPORT.get("qsa_build_hits", 0)) + 1
+                _HOOK_REPORT["qsa_build_hits"] = hits
+                if hits == 1:
+                    logger.info("DeepEP auto QSA phase hook hit")
             return metadata
 
         build._hcu_phase_patched = True  # type: ignore[attr-defined]
@@ -947,10 +1013,10 @@ def _patch_qsa_phase_metadata() -> None:
             is_prefilling = getattr(metadata, "is_prefilling", None)
             updated = original_update(self, metadata, blk_table, slot_mapping)
             if is_prefilling is not None:
-                try:
-                    setattr(updated, "is_prefilling", is_prefilling)
-                except Exception:
-                    pass
+                setattr(updated, "is_prefilling", is_prefilling)
+                _HOOK_REPORT["qsa_update_hits"] = (
+                    int(_HOOK_REPORT.get("qsa_update_hits", 0)) + 1
+                )
             return updated
 
         update_block_table._hcu_phase_patched = True  # type: ignore[attr-defined]
@@ -993,6 +1059,13 @@ def _patch_runner_dummy_phase() -> None:
             # Profile runs and non-uniform dummies always contribute HT
             # (prefill) evidence; only real uniform decode dummies are LL.
             phase = "decode" if (uniform_decode and not is_profile) else "prefill"
+            hits = int(_HOOK_REPORT.get("runner_dummy_hits", 0)) + 1
+            _HOOK_REPORT["runner_dummy_hits"] = hits
+            if hits == 1:
+                logger.info(
+                    "DeepEP auto runner dummy phase hook hit: phase=%s",
+                    phase,
+                )
             token = _DUMMY_PHASE.set(phase)
             try:
                 return _original(self, *args, **kwargs)

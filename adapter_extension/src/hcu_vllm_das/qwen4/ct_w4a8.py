@@ -161,6 +161,8 @@ class Qwen4CTW4A8Config(CompressedTensorsConfig):
             if (
                 config is None
                 or config.model_config.enforce_eager
+                or not getattr(config, "use_v2_model_runner", False)
+                or getattr(config, "kv_transfer_config", None) is not None
                 or config.parallel_config.expert_placement_strategy != "linear"
                 or (parallel.tp_size, parallel.dp_size, parallel.ep_size)
                 != (1, 2, 2)
