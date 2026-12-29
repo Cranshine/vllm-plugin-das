@@ -270,19 +270,17 @@ def engine_auto_ll_capacity(vllm_config: object) -> int:
     return auto_ll_capacity_from_config(vllm_config)
 
 
-def _normalize_graph_policy(args: object) -> None:
-    """Narrow dynamic auto graphs to FULL_DECODE_ONLY (HT is eager).
+def _normalize_final_compilation(vllm_config: object) -> None:
+    """Normalize the FINAL VllmConfig graph policy after vLLM defaults merge.
 
-    Also bound FULL graph buckets by the decode-side LL capacity.  The old
-    auto allocated LL with ``max_num_seqs * (1 + num_speculative_tokens)``;
-    capturing a FULL bucket larger than that would exceed the checked LL
-    receive capacity.
+    EngineArgs early normalization cannot see vLLM's O2 default mode
+    (FULL_AND_PIECEWISE) nor the independent --cudagraph-capture-sizes /
+    --max-cudagraph-capture-size CLI fields, which are merged only inside
+    create_engine_config.  Final None is never treated as permission to
+    enable graphs; explicit NONE / eager stays NONE.
     """
 
-    dp_size = int(getattr(args, "data_parallel_size", 1) or 1)
-    if dp_size <= 1:
-        return
-    compilation = getattr(args, "compilation_config", None)
+    compilation = getattr(vllm_config, "compilation_config", None)
     if compilation is None:
         return
     from vllm.config.compilation import CUDAGraphMode
@@ -291,28 +289,30 @@ def _normalize_graph_policy(args: object) -> None:
     if isinstance(mode, str):
         mode = CUDAGraphMode[mode]
     if mode in (CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL):
-        compilation.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
-    elif mode == CUDAGraphMode.PIECEWISE:
-        compilation.cudagraph_mode = CUDAGraphMode.NONE
-    ll_capacity = _auto_ll_capacity(args)
-    if not ll_capacity:
+        mode = CUDAGraphMode.FULL_DECODE_ONLY
+    elif mode in (CUDAGraphMode.PIECEWISE, None):
+        mode = CUDAGraphMode.NONE
+    compilation.cudagraph_mode = mode
+    if mode != CUDAGraphMode.FULL_DECODE_ONLY:
         return
-    sizes = getattr(compilation, "cudagraph_capture_sizes", None)
-    if sizes:
-        filtered = [int(size) for size in sizes if int(size) <= ll_capacity]
-        if not filtered:
-            raise ValueError(
-                "DeepEP auto: all cudagraph_capture_sizes "
-                f"{list(sizes)!r} exceed the decode-side LL capacity "
-                f"{ll_capacity}; refusing to keep oversized FULL buckets"
-            )
-        compilation.cudagraph_capture_sizes = filtered
-        if hasattr(compilation, "max_cudagraph_capture_size"):
-            compilation.max_cudagraph_capture_size = max(filtered)
-    else:
-        max_size = getattr(compilation, "max_cudagraph_capture_size", None)
-        if max_size is not None and int(max_size) > ll_capacity:
-            compilation.max_cudagraph_capture_size = ll_capacity
+    ll_capacity = engine_auto_ll_capacity(vllm_config)
+    sizes = list(getattr(compilation, "cudagraph_capture_sizes", None) or ())
+    if not sizes:
+        raise ValueError(
+            "DeepEP auto FULL_DECODE_ONLY requires non-empty "
+            "cudagraph_capture_sizes; refusing to enable FULL graphs "
+            "without buckets"
+        )
+    filtered = [int(size) for size in sizes if int(size) <= ll_capacity]
+    if not filtered:
+        raise ValueError(
+            "DeepEP auto: all cudagraph_capture_sizes "
+            f"{sizes!r} exceed the decode-side LL capacity {ll_capacity}; "
+            "refusing to keep oversized FULL buckets"
+        )
+    compilation.cudagraph_capture_sizes = filtered
+    # Keep the derived max in lockstep with the filtered bucket list.
+    compilation.max_cudagraph_capture_size = max(filtered)
 
 
 def _normalize_engine_args(args: object) -> bool:
@@ -337,7 +337,6 @@ def _normalize_engine_args(args: object) -> bool:
         )
     )
     if marked:
-        _normalize_graph_policy(args)
         ll_capacity = _auto_ll_capacity(args)
         additional = getattr(args, "additional_config", None)
         if ll_capacity and isinstance(additional, dict):
@@ -1036,23 +1035,26 @@ def _patch_engine_args() -> None:
         if getattr(original_add, "_hcu_deepep_auto_choices", False):
             continue
 
-        @functools.wraps(original_add)
-        def add_cli_args(parser, _original=original_add):
-            result = _original(parser)
-            target = result if result is not None else parser
-            actions = {
-                getattr(action, "dest", None): action
-                for action in getattr(target, "_actions", ())
-            }
-            action = actions.get("all2all_backend")
-            if action is not None:
-                choices = getattr(action, "choices", None)
-                if choices is not None and AUTO_BACKEND not in choices:
-                    action.choices = tuple(choices) + (AUTO_BACKEND,)
-            return result
+        def _make_add_cli_args(original):
+            @functools.wraps(original)
+            def add_cli_args(parser, *args, **kwargs):
+                result = original(parser, *args, **kwargs)
+                target = result if result is not None else parser
+                actions = {
+                    getattr(action, "dest", None): action
+                    for action in getattr(target, "_actions", ())
+                }
+                action = actions.get("all2all_backend")
+                if action is not None:
+                    choices = getattr(action, "choices", None)
+                    if choices is not None and AUTO_BACKEND not in choices:
+                        action.choices = tuple(choices) + (AUTO_BACKEND,)
+                return result
 
-        add_cli_args._hcu_deepep_auto_choices = True  # type: ignore[attr-defined]
-        setattr(cls, "add_cli_args", staticmethod(add_cli_args))
+            add_cli_args._hcu_deepep_auto_choices = True  # type: ignore[attr-defined]
+            return add_cli_args
+
+        setattr(cls, "add_cli_args", staticmethod(_make_add_cli_args(original_add)))
 
     original_create = EngineArgs.create_engine_config
     if not getattr(original_create, "_hcu_deepep_auto_patched", False):
@@ -1065,6 +1067,22 @@ def _patch_engine_args() -> None:
             _normalize_engine_args(self)
             config = original_create(self, *args, **kwargs)
             if marker_from_config(config):
+                # Final target config is authoritative: recompute/rewrite the
+                # engine-wide LL capacity sidecar, then normalize graph mode
+                # and capture buckets (covers O2 defaults and independent
+                # --cudagraph-capture-sizes/--max-cudagraph-capture-size).
+                additional = getattr(config, "additional_config", None)
+                if not isinstance(additional, dict):
+                    additional = {}
+                    config.additional_config = additional
+                hcu = additional.get("hcu")
+                if not isinstance(hcu, dict):
+                    hcu = {}
+                    additional["hcu"] = hcu
+                hcu["deepep_auto_ll_capacity"] = int(
+                    auto_ll_capacity_from_config(config)
+                )
+                _normalize_final_compilation(config)
                 validate_auto_final_config(config)
             return config
 
