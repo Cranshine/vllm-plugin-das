@@ -344,6 +344,21 @@ def _is_eligible_bf16_lm_head(
     )
 
 
+def _use_target_local2(processor, lm_head, hidden_states, embedding_bias) -> bool:
+    # Only enable_bf16_head sets this marker, after checking gfx936, W4A8,
+    # LoRA, EP and the installed BF16 projection. Never infer it from M alone.
+    return (
+        hidden_states.shape in ((84, 2048), (88, 2048))
+        and getattr(lm_head, "tp_size", None) == 1
+        and getattr(lm_head, "_hcu_gfx936_bf16_head_buckets", False)
+        and _is_eligible_bf16_lm_head(processor, lm_head, hidden_states, embedding_bias)
+        and lm_head.weight.shape == (248320, 2048)
+        and hidden_states.device == lm_head.weight.device
+        and hidden_states.stride(1) == 1
+        and hidden_states.stride(0) >= 2048
+    )
+
+
 def _can_split_vocab(valid_n: int) -> bool:
     return valid_n >= 131072 and valid_n % 256 == 0
 
@@ -698,9 +713,25 @@ def install_skinny_lm_head() -> None:
                 return top_tokens.squeeze(-1).to(torch.int64)
         return orig_get_top_tokens(self, lm_head, hidden_states, embedding_bias)
 
-    for cls in (Qwen4ExpForCausalLM, Qwen4ExpMTP):
-        _bind_qwen4_processor(
-            cls, LogitsProcessor, patched_apply_head, patched_get_top_tokens
-        )
+    # Bind by processor role, not by weight identity: target and draft can
+    # share a head. Token-only selection continues to use the existing path.
+    target_apply = patched_apply_head
+    if (
+        aiter_skinny is not None
+        and os.getenv("VLLM_HCU_SKINNY_LM_HEAD_GFX936_TP1_TARGET_M84_88") == "1"
+        and os.getenv("HCU_QWEN4_GFX936_BF16_HEAD_LOCAL_OUT", "0") == "0"
+    ):
+        @functools.wraps(orig_apply_head)
+        def target_apply(self, lm_head, hidden_states, embedding_bias):
+            if _use_target_local2(self, lm_head, hidden_states, embedding_bias):
+                return orig_apply_head(self, lm_head, hidden_states, embedding_bias)
+            return patched_apply_head(self, lm_head, hidden_states, embedding_bias)
+
+    _bind_qwen4_processor(
+        Qwen4ExpForCausalLM, LogitsProcessor, target_apply, patched_get_top_tokens
+    )
+    _bind_qwen4_processor(
+        Qwen4ExpMTP, LogitsProcessor, patched_apply_head, patched_get_top_tokens
+    )
     _install_dp2_draft_lockstep_hooks()
     logger.info("Enabled skinny_lm_head for Qwen4 target and MTP instances")
