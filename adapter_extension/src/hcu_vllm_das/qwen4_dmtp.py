@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0
 """Qwen4-35B-A3B DMTP (DFlash2 + HyperConnection + MTP prefix) plugin adaptation.
 
 Zero-core-edit plugin support for `/models/Qwen4_35B_A3B_dmtp` (DFlash2DraftModel
@@ -1513,6 +1513,38 @@ def _patch_dflash2_model_and_speculator() -> None:
             else:
                 super().init_cudagraph_manager(cudagraph_mode)
             self.mtp_helper.init_cudagraph_manager(cudagraph_mode)
+            # Qwen4DMTP stage 1 feeds the target batch (target decode query
+            # width = 1 + target num_speculative_tokens, here 4) into the
+            # native MTP helper.  The helper's own SpeculatorCudaGraphManager
+            # is normally sized by its mtp config (num_speculative_tokens=1
+            # -> decode_query_len=2), so dispatch falls back to eager NONE
+            # for every target decode step.  Retarget only its prefill graph
+            # manager to the target query width so MTP helper layers are
+            # captured/replayed in the target FULL decode graph (and bind to
+            # the LL/auto delegate through the capture-mode scope).
+            target_query_len = int(self.num_query_per_req)
+            mtp_query_len = (
+                int(getattr(self.mtp_helper, "num_speculative_steps", 1)) + 1
+            )
+            if target_query_len > mtp_query_len:
+                from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.cudagraph_utils import (
+                    SpeculatorCudaGraphManager,
+                )
+
+                self.mtp_helper.prefill_cudagraph_manager = (
+                    SpeculatorCudaGraphManager(
+                        self.mtp_helper.vllm_config,
+                        self.mtp_helper.device,
+                        cudagraph_mode,
+                        target_query_len,
+                    )
+                )
+                logger.info(
+                    "Qwen4DMTP: retargeted native MTP helper prefill graph "
+                    "manager decode_query_len %d -> %d",
+                    mtp_query_len,
+                    target_query_len,
+                )
 
         def capture(self) -> None:
             self.mtp_helper.capture()

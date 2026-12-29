@@ -1339,6 +1339,9 @@ def _patch_step_trace() -> None:
     candidates = (
         "vllm.v1.worker.gpu.model_runner",
         "vllm.v1.worker.gpu_model_runner",
+        "vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator",
+        "vllm.v1.worker.gpu.spec_decode.dflash.speculator",
+        "vllm.v1.worker.gpu.spec_decode.dflash2.speculator",
     )
     for module_name in candidates:
         try:
