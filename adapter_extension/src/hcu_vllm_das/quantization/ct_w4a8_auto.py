@@ -24,7 +24,9 @@ from ..moe.ct_w4a8_runtime import (
 )
 from ..qwen4.deepep_auto import (
     AUTO_BACKEND,
+    auto_ll_capacity_from_config,
     choose_deepep_auto_low_latency,
+    deep_auto_hook_report,
     validate_auto_graph_mode,
 )
 from .ct_w4a8_weights import PackedCTWeights
@@ -80,15 +82,17 @@ class HcuCTW4A8AutoMoEMethod(FusedMoEMethodBase):
         # Decode-side capacity: old 0.28.1 auto allocated LL with
         # max_num_seqs * (1 + num_speculative_tokens), not the prefill budget.
         try:
-            scheduler = config.scheduler_config
-            spec = getattr(config, "speculative_config", None)
-            num_spec = int(getattr(spec, "num_speculative_tokens", 0) or 0)
-            ll_decode_capacity = int(scheduler.max_num_seqs) * (1 + num_spec)
-            self._ll_capacity = max(
-                1, min(int(self._capacity), ll_decode_capacity)
+            self._ll_capacity = min(
+                int(self._capacity), auto_ll_capacity_from_config(config)
             )
         except Exception:
             self._ll_capacity = int(self._capacity)
+        hooks = deep_auto_hook_report()
+        if not hooks.get("qsa_phase") or not int(hooks.get("runner_dummy", 0)):
+            raise RuntimeError(
+                "Qwen4 DeepEP auto requires the QSA is_prefilling and "
+                f"GPUModelRunner._dummy_run phase hooks; installed={hooks}"
+            )
         self._packed = None
         self._failed = False
         self._ll_kernel = None
@@ -243,9 +247,42 @@ class HcuCTW4A8AutoMoEMethod(FusedMoEMethodBase):
                     "DeepEP auto HT/LL prepares must share the same buffered "
                     "handle from DeepEPAutoAll2AllManager"
                 )
+            if getattr(manager, "_auto_handle", None) is not ll_buffer:
+                raise RuntimeError(
+                    "DeepEP auto manager handle is not the LL prepare buffer"
+                )
+            if getattr(ll_buffer, "low_latency_mode", None) is not True:
+                raise RuntimeError(
+                    "DeepEP auto expects the shared manager buffer to be "
+                    "allocated in low-latency mode"
+                )
+            if getattr(ll_prepare, "reset_before_dispatch", False):
+                raise RuntimeError(
+                    "DeepEP auto LL prepare has per-layer "
+                    "reset_before_dispatch; per-forward cleanup contract is "
+                    "ambiguous"
+                )
+            if (
+                getattr(ht_prepare, "rank_expert_offset", None)
+                != int(ht_moe.moe_parallel_config.ep_rank)
+                * int(ht_moe.num_local_experts)
+            ):
+                raise RuntimeError(
+                    "DeepEP auto HT rank_expert_offset does not match "
+                    "ep_rank * num_local_experts"
+                )
+            if (
+                int(ll_prepare.num_dispatchers())
+                != int(ht_prepare.num_dispatchers())
+                or int(ll_prepare.num_dispatchers())
+                != int(ht_moe.moe_parallel_config.ep_size)
+            ):
+                raise RuntimeError(
+                    "DeepEP auto LL/HT dispatcher count disagrees with EP size"
+                )
             for delegate in (ll_prepare, ht_prepare):
                 dtype = delegate.topk_indices_dtype()
-                if dtype not in (None, torch.int64):
+                if dtype != torch.int64:
                     raise RuntimeError(
                         "DeepEP auto expects int64 top-k IDs, got "
                         f"{dtype!r} from {type(delegate).__name__}"
@@ -313,11 +350,20 @@ class HcuCTW4A8AutoMoEMethod(FusedMoEMethodBase):
             or self._packed.state != "ready"
         ):
             raise RuntimeError("CT W4A8 auto weights/kernel are not ready")
-        if x.shape[0] > self._capacity:
+        use_low_latency = choose_deepep_auto_low_latency(
+            self._config,
+            num_tokens=x.shape[0],
+            ll_capacity=self._ll_capacity,
+            ht_capacity=self._capacity,
+        )
+        if x.shape[0] > self._capacity and not use_low_latency:
+            # Group-consistent capacity rejection normally fires inside
+            # choose(); keep a single-rank guard only after the collective.
             raise ValueError("CT W4A8 auto input exceeds checked token capacity")
-        use_low_latency = choose_deepep_auto_low_latency(self._config)
         if use_low_latency and x.shape[0] > self._ll_capacity:
-            raise ValueError(
+            # For FULL graph the synced bucket is identical on every rank;
+            # for NONE, _dp_phase_sync falls back all ranks to HT before here.
+            raise RuntimeError(
                 "CT W4A8 auto decode batch exceeds checked LL capacity "
                 f"({x.shape[0]} > {self._ll_capacity})"
             )

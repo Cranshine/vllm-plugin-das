@@ -129,6 +129,18 @@ class Qwen4CTW4A8Config(CompressedTensorsConfig):
                 # PLE-mtp checkpoints quantize the MTP experts to W8A8 INT8
                 # instead of W4A8. Keep the native CT INT8 MoE loader/runner
                 # for those layers (DMTp) while main experts stay on W4A8.
+                cfg = get_current_vllm_config_or_none()
+                parallel = layer.moe_config.moe_parallel_config
+                from .deepep_auto import marker_from_config
+
+                if (
+                    parallel.all2all_backend == "deepep_auto"
+                    or (cfg is not None and marker_from_config(cfg))
+                ):
+                    raise ValueError(
+                        "Qwen4 CT deepep_auto is not supported for W8A8 MTP "
+                        "experts; only the main W4A8 MoE path is owned"
+                    )
                 return super().get_quant_method(layer, prefix)
             raise ValueError(f"Qwen4 CT experts require uniform channel INT4/token INT8: {prefix}: {schemes}")
         config = get_current_vllm_config_or_none()
@@ -138,6 +150,14 @@ class Qwen4CTW4A8Config(CompressedTensorsConfig):
             from ..quantization.ct_w4a8 import validate_topology
             from ..quantization.ct_w4a8_auto import HcuCTW4A8AutoMoEMethod
 
+            import vllm
+            from packaging.version import Version
+
+            if Version(vllm.__version__).release[:2] != (0, 33):
+                raise ValueError(
+                    "Qwen4 CT deepep_auto is audited only on the vLLM 0.33 "
+                    "runner/QSA metadata path"
+                )
             if (
                 config is None
                 or config.model_config.enforce_eager
@@ -151,16 +171,30 @@ class Qwen4CTW4A8Config(CompressedTensorsConfig):
                 or moe.moe_backend != "deep_gemm"
                 or parallel.enable_eplb
                 or getattr(config.parallel_config, "enable_dbo", False)
+                or getattr(config.parallel_config, "use_ubatching", False)
                 or int(getattr(config.parallel_config, "ubatch_size", 1) or 1) > 1
                 or getattr(moe, "apply_router_weight_on_input", False)
                 or getattr(moe, "use_deferred_moe_finalize", False)
+                or getattr(moe, "aiter_fmoe_shared_expert_enabled", False)
+                or int(
+                    getattr(
+                        getattr(layer, "expert_map_manager", None),
+                        "num_fused_shared_experts",
+                        0,
+                    )
+                    or 0
+                )
+                > 0
+                or int(parallel.ep_rank) != int(parallel.dp_rank)
                 or os.environ.get("HCU_QWEN4_CT_DEEPEP_LL") == "1"
                 or os.environ.get("HCU_QWEN4_CT_DEEPEP_HT") == "1"
             ):
                 raise ValueError(
-                    "Qwen4 CT deepep_auto is restricted to graph-enabled TP1 "
-                    "DP2 EP2 linear DeepGEMM on the verified W4A8 geometry "
-                    "without DBO/ubatching/EPLB/deferred-finalize"
+                    "Qwen4 CT deepep_auto is restricted to TP1 DP2 EP2 "
+                    "linear DeepGEMM on the verified W4A8 geometry with "
+                    "FULL_DECODE_ONLY or NONE graph mode, without "
+                    "DBO/ubatching/EPLB/deferred-finalize or fused shared "
+                    "experts"
                 )
             validate_topology(config, moe)
             return HcuCTW4A8AutoMoEMethod(
