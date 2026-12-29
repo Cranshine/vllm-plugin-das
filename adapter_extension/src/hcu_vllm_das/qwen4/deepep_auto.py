@@ -21,6 +21,7 @@ import inspect
 import logging
 import os
 import threading
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
@@ -37,13 +38,35 @@ _auto_manager_cls = None
 _DUMMY_PHASE: ContextVar[str | None] = ContextVar(
     "hcu_deepep_auto_dummy_phase", default=None
 )
+_CAPTURE_MODE: ContextVar[object | None] = ContextVar(
+    "hcu_deepep_auto_capture_mode", default=None
+)
+
+
+def _trace_log(message: str, *args: object) -> None:
+    """Opt-in smoke tracing (logger level is reset by vLLM logging config)."""
+
+    if os.environ.get("VLLM_HCU_DEEPEP_AUTO_TRACE", "0") == "1":
+        logger.warning(message, *args)
 _HOOK_REPORT: dict[str, object] = {
     "qsa_phase": False,
     "runner_dummy": 0,
     "qsa_build_hits": 0,
     "qsa_update_hits": 0,
     "runner_dummy_hits": 0,
+    "cudagraph_capture": False,
 }
+
+
+@contextmanager
+def _deepep_auto_capture_mode_scope(cudagraph_mode: object | None):
+    """Expose the descriptor mode while upstream calls FULL capture as NONE."""
+
+    token = _CAPTURE_MODE.set(cudagraph_mode)
+    try:
+        yield
+    finally:
+        _CAPTURE_MODE.reset(token)
 
 # Old vllm_hcu framework constants (0.28.1 reference).
 _HT_NVL_BUFFER_BYTES = 1_000_000_000
@@ -109,20 +132,33 @@ def _auto_ll_capacity(args: object) -> int | None:
     max_num_seqs = getattr(args, "max_num_seqs", None)
     if max_num_seqs is None:
         return None
+    try:
+        max_num_seqs_int = int(max_num_seqs)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"DeepEP auto has invalid max_num_seqs={max_num_seqs!r}"
+        ) from exc
+    if max_num_seqs_int <= 0:
+        raise ValueError(
+            f"DeepEP auto requires positive max_num_seqs, got {max_num_seqs!r}"
+        )
     spec = getattr(args, "speculative_config", None)
     num_spec = 0
     if isinstance(spec, dict):
         num_spec = spec.get("num_speculative_tokens", 0) or 0
     elif spec is not None:
         num_spec = getattr(spec, "num_speculative_tokens", 0) or 0
-    try:
-        capacity = max(1, int(max_num_seqs) * (1 + int(num_spec)))
-        max_batched = getattr(args, "max_num_batched_tokens", None)
-        if max_batched is not None:
-            capacity = min(capacity, int(max_batched))
-        return max(1, capacity)
-    except (TypeError, ValueError):
-        return None
+    capacity = max_num_seqs_int * (1 + int(num_spec))
+    max_batched = getattr(args, "max_num_batched_tokens", None)
+    if max_batched is not None:
+        max_batched_int = int(max_batched)
+        if max_batched_int <= 0:
+            raise ValueError(
+                "DeepEP auto requires positive max_num_batched_tokens, got "
+                f"{max_batched!r}"
+            )
+        capacity = min(capacity, max_batched_int)
+    return max(1, capacity)
 
 
 def auto_ll_capacity_from_config(vllm_config: object) -> int:
@@ -130,15 +166,56 @@ def auto_ll_capacity_from_config(vllm_config: object) -> int:
 
     scheduler = getattr(vllm_config, "scheduler_config", None)
     spec = getattr(vllm_config, "speculative_config", None)
-    max_num_seqs = int(getattr(scheduler, "max_num_seqs", 0) or 0)
-    max_batched = int(
-        getattr(scheduler, "max_num_batched_tokens", 0) or 0
-    )
+    raw_max_num_seqs = getattr(scheduler, "max_num_seqs", None)
+    raw_max_batched = getattr(scheduler, "max_num_batched_tokens", None)
+    try:
+        max_num_seqs = int(raw_max_num_seqs)
+        max_batched = int(raw_max_batched)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "DeepEP auto final config is missing scheduler capacity bounds: "
+            f"max_num_seqs={raw_max_num_seqs!r}, "
+            f"max_num_batched_tokens={raw_max_batched!r}"
+        ) from exc
+    if max_num_seqs <= 0 or max_batched <= 0:
+        raise ValueError(
+            "DeepEP auto requires positive scheduler capacity bounds: "
+            f"max_num_seqs={max_num_seqs}, max_num_batched_tokens={max_batched}"
+        )
     num_spec = int(getattr(spec, "num_speculative_tokens", 0) or 0)
     capacity = max(1, max_num_seqs * (1 + num_spec))
-    if max_batched > 0:
-        capacity = min(capacity, max_batched)
+    capacity = min(capacity, max_batched)
     return max(1, capacity)
+
+
+def engine_auto_ll_capacity(vllm_config: object) -> int:
+    """Engine-level LL capacity (target policy, shared by MTP/draft layers).
+
+    MTP/draft sub-configs may temporarily set ``num_speculative_tokens=1``
+    while sharing the target's capture buckets; they must not shrink the
+    engine-wide LL capacity below the capture grid.
+    """
+
+    additional = getattr(vllm_config, "additional_config", None)
+    if isinstance(additional, dict):
+        hcu = additional.get("hcu")
+        if isinstance(hcu, dict):
+            stored = hcu.get("deepep_auto_ll_capacity")
+            if stored is not None:
+                try:
+                    capacity = int(stored)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        "DeepEP auto sidecar deepep_auto_ll_capacity is "
+                        f"invalid: {stored!r}"
+                    ) from exc
+                if capacity <= 0:
+                    raise ValueError(
+                        "DeepEP auto sidecar deepep_auto_ll_capacity must be "
+                        f"positive, got {capacity}"
+                    )
+                return capacity
+    return auto_ll_capacity_from_config(vllm_config)
 
 
 def _normalize_graph_policy(args: object) -> None:
@@ -209,6 +286,14 @@ def _normalize_engine_args(args: object) -> bool:
     )
     if marked:
         _normalize_graph_policy(args)
+        ll_capacity = _auto_ll_capacity(args)
+        additional = getattr(args, "additional_config", None)
+        if ll_capacity and isinstance(additional, dict):
+            hcu = additional.get("hcu")
+            if not isinstance(hcu, dict):
+                hcu = {}
+                additional["hcu"] = hcu
+            hcu["deepep_auto_ll_capacity"] = int(ll_capacity)
         normalized = True
     return normalized
 
@@ -412,6 +497,8 @@ def _attention_phase(attn_metadata: object) -> tuple[bool, bool, bool]:
         if has_counts:
             found = True
             recognized = True
+            if meta_active is None:
+                meta_unknown = True
             prefill_positive = False
             decode_positive = False
             if num_prefills is not None:
@@ -429,9 +516,14 @@ def _attention_phase(attn_metadata: object) -> tuple[bool, bool, bool]:
                     except (TypeError, ValueError):
                         pass
             if decode_positive:
-                has_decode = True
+                if meta_active is True:
+                    has_decode = True
+                else:
+                    # A positive decode count with unreadable/zero actual
+                    # tokens is inconsistent; never use it as an LL vote.
+                    meta_unknown = True
             if (
-                meta_active is not False
+                meta_active is True
                 and not prefill_positive
                 and not decode_positive
             ):
@@ -628,15 +720,25 @@ def choose_deepep_auto_low_latency(
             "DeepEP auto phase selection requires the current VllmConfig"
         )
     if ll_capacity is None:
-        try:
-            ll_capacity = auto_ll_capacity_from_config(vllm_config)
-        except Exception:
-            ll_capacity = None
+        ll_capacity = engine_auto_ll_capacity(vllm_config)
     if ht_capacity is None:
         ht_capacity = getattr(
             getattr(vllm_config, "scheduler_config", None),
             "max_num_batched_tokens",
             None,
+        )
+    try:
+        ll_capacity = int(ll_capacity)
+        ht_capacity = int(ht_capacity)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(
+            "DeepEP auto requires positive integer HT/LL capacities; got "
+            f"ll={ll_capacity!r}, ht={ht_capacity!r}"
+        ) from exc
+    if ll_capacity <= 0 or ht_capacity <= 0 or ll_capacity > ht_capacity:
+        raise RuntimeError(
+            "DeepEP auto has invalid capacities: "
+            f"ll={ll_capacity}, ht={ht_capacity}"
         )
     mode = getattr(ctx, "cudagraph_runtime_mode", None)
     if mode is None:
@@ -655,8 +757,23 @@ def choose_deepep_auto_low_latency(
         raise RuntimeError(
             f"DeepEP auto does not recognize cudagraph runtime mode {mode!r}"
         )
+    # Ported from vllm_hcu 0.28.1 forward_context_runtime.py: upstream calls
+    # FULL warmup/capture forwards with cudagraph_runtime_mode=NONE; the
+    # capture wrapper exposes the real descriptor mode via this ContextVar.
+    effective_mode_name = mode_name
+    capture_mode = _CAPTURE_MODE.get()
+    if mode_name == "NONE" and capture_mode is not None:
+        capture_name = getattr(capture_mode, "name", str(capture_mode))
+        if capture_name == "FULL":
+            effective_mode_name = "FULL"
     cached = getattr(ctx, "_hcu_deepep_auto_low_latency", None)
     if cached is not None:
+        cached_mode = getattr(ctx, "_hcu_deepep_auto_mode", None)
+        if cached_mode is not None and cached_mode != effective_mode_name:
+            raise RuntimeError(
+                "DeepEP auto runtime mode changed within one forward: "
+                f"{cached_mode} -> {effective_mode_name}"
+            )
         # Validate the cached decision's capacity contract for this layer too;
         # do not blindly return a mode cached by an earlier layer/call.
         if num_tokens is not None:
@@ -671,7 +788,7 @@ def choose_deepep_auto_low_latency(
                     f"{num_tokens} > {ll_capacity}"
                 )
         return bool(cached)
-    if mode_name in ("FULL", "FULL_DECODE_ONLY"):
+    if effective_mode_name in ("FULL", "FULL_DECODE_ONLY"):
         # The 0.33 V2 runner synchronizes cudagraph_mode across DP ranks by
         # taking the minimum (dp_utils._run_ar/_post_process_cudagraph_mode and
         # dispatch_cg_and_sync_dp), so all DP ranks enter FULL together and
@@ -688,7 +805,7 @@ def choose_deepep_auto_low_latency(
                     f"{num_tokens} > {ll_capacity}"
                 )
         result = True
-    elif mode_name in ("PIECEWISE", "FULL_AND_PIECEWISE"):
+    elif effective_mode_name in ("PIECEWISE", "FULL_AND_PIECEWISE"):
         # Unsupported capture contract: dynamic auto must be normalized to
         # FULL_DECODE_ONLY or NONE before model initialization.  Keeping this
         # fail-closed prevents HT from being captured as PIECEWISE.
@@ -713,11 +830,18 @@ def choose_deepep_auto_low_latency(
     # Cache writes are part of the per-forward contract; do not swallow a
     # failure that would otherwise cause a DP reduction per MoE layer.
     setattr(ctx, "_hcu_deepep_auto_low_latency", bool(result))
+    setattr(ctx, "_hcu_deepep_auto_mode", effective_mode_name)
     setattr(ctx, "deepep_auto_use_low_latency", bool(result))
+    _trace_log(
+        "DeepEP auto delegate=%s mode=%s tokens=%s",
+        "LL" if result else "HT",
+        effective_mode_name,
+        num_tokens,
+    )
     logger.debug(
         "DeepEP auto delegate=%s mode=%s",
         "LL" if result else "HT",
-        mode_name,
+        effective_mode_name,
     )
     return bool(result)
 
@@ -742,13 +866,20 @@ def validate_auto_graph_mode(vllm_config: object) -> object:
             "HT or a mixed graph under LL"
         )
     if mode == allowed[0]:
-        capacity = auto_ll_capacity_from_config(vllm_config)
+        capacity = engine_auto_ll_capacity(vllm_config)
         sizes = list(getattr(compilation, "cudagraph_capture_sizes", None) or ())
         oversized = [int(size) for size in sizes if int(size) > capacity]
         if oversized:
+            scheduler = getattr(vllm_config, "scheduler_config", None)
+            spec = getattr(vllm_config, "speculative_config", None)
             raise ValueError(
                 "DeepEP auto FULL_DECODE_ONLY buckets exceed the decode-side "
-                f"LL capacity {capacity}: {oversized}"
+                f"LL capacity {capacity}: {oversized}; "
+                f"max_num_seqs={getattr(scheduler, 'max_num_seqs', None)}, "
+                "max_num_batched_tokens="
+                f"{getattr(scheduler, 'max_num_batched_tokens', None)}, "
+                "num_speculative_tokens="
+                f"{getattr(spec, 'num_speculative_tokens', None)}"
             )
         max_size = getattr(compilation, "max_cudagraph_capture_size", None)
         if max_size is not None and int(max_size) > capacity:
@@ -763,7 +894,7 @@ def validate_auto_final_config(vllm_config: object) -> int:
     """Validate final VllmConfig produced by EngineArgs.create_engine_config."""
 
     mode = validate_auto_graph_mode(vllm_config)
-    capacity = auto_ll_capacity_from_config(vllm_config)
+    capacity = engine_auto_ll_capacity(vllm_config)
     logger.info(
         "DeepEP auto final config: mode=%s, ll_capacity=%d, "
         "capture_sizes=%s",
@@ -895,6 +1026,12 @@ def _patch_moe_parallel_config() -> None:
                         f"ParallelConfig.all2all_backend={UPSTREAM_BACKEND!r}, "
                         f"got {backend!r}"
                     )
+                if getattr(result, "all2all_backend", None) != UPSTREAM_BACKEND:
+                    raise ValueError(
+                        "HCU deepep_auto upstream make() did not preserve "
+                        f"{UPSTREAM_BACKEND!r}: got "
+                        f"{getattr(result, 'all2all_backend', None)!r}"
+                    )
                 result.all2all_backend = AUTO_BACKEND
             return result
 
@@ -998,7 +1135,7 @@ def _patch_qsa_phase_metadata() -> None:
                 hits = int(_HOOK_REPORT.get("qsa_build_hits", 0)) + 1
                 _HOOK_REPORT["qsa_build_hits"] = hits
                 if hits == 1:
-                    logger.info("DeepEP auto QSA phase hook hit")
+                    _trace_log("DeepEP auto QSA phase hook hit")
             return metadata
 
         build._hcu_phase_patched = True  # type: ignore[attr-defined]
@@ -1059,24 +1196,72 @@ def _patch_runner_dummy_phase() -> None:
             # Profile runs and non-uniform dummies always contribute HT
             # (prefill) evidence; only real uniform decode dummies are LL.
             phase = "decode" if (uniform_decode and not is_profile) else "prefill"
+            token = _DUMMY_PHASE.set(phase)
+            try:
+                result = _original(self, *args, **kwargs)
+            finally:
+                _DUMMY_PHASE.reset(token)
+            # Count a real completed hook hit only after the original returns.
             hits = int(_HOOK_REPORT.get("runner_dummy_hits", 0)) + 1
             _HOOK_REPORT["runner_dummy_hits"] = hits
             if hits == 1:
-                logger.info(
+                _trace_log(
                     "DeepEP auto runner dummy phase hook hit: phase=%s",
                     phase,
                 )
-            token = _DUMMY_PHASE.set(phase)
-            try:
-                return _original(self, *args, **kwargs)
-            finally:
-                _DUMMY_PHASE.reset(token)
+            return result
 
         dummy_run._hcu_phase_patched = True  # type: ignore[attr-defined]
         runner_cls._dummy_run = dummy_run
         _HOOK_REPORT["runner_dummy"] = (
             int(_HOOK_REPORT.get("runner_dummy", 0)) + 1
         )
+
+
+def _patch_cudagraph_capture() -> None:
+    """Port of 0.28.1 patch_mrv2_cudagraph_stream capture-mode scope.
+
+    vLLM 0.33 calls FULL warmup/capture forwards with mode=NONE.  Wrap
+    CudaGraphManager.capture's create_forward_fn so choose() sees the real
+    descriptor cg_mode (FULL -> LL) instead of entering DP phase sync inside
+    capture.  The current 0.33 core already passes a dedicated capture stream
+    to torch.cuda.graph, so the old stream wrapper is not needed.
+    """
+
+    try:
+        from vllm.v1.worker.gpu import cudagraph_utils
+    except Exception:
+        logger.warning(
+            "DeepEP auto: vLLM CudaGraphManager capture module is unavailable"
+        )
+        return
+    manager_cls = getattr(cudagraph_utils, "CudaGraphManager", None)
+    if manager_cls is None:
+        return
+    original_capture = getattr(manager_cls, "capture", None)
+    if original_capture is None or getattr(
+        original_capture, "_hcu_auto_capture_patched", False
+    ):
+        return
+
+    @functools.wraps(original_capture)
+    def capture_with_mode_scope(self, create_forward_fn, *args, **kwargs):
+        def create_forward(desc, warmup):
+            forward = create_forward_fn(desc, warmup)
+            capture_mode = getattr(desc, "cg_mode", None)
+
+            @functools.wraps(forward)
+            def forward_with_capture_mode(*forward_args, **forward_kwargs):
+                with _deepep_auto_capture_mode_scope(capture_mode):
+                    return forward(*forward_args, **forward_kwargs)
+
+            return forward_with_capture_mode
+
+        return original_capture(self, create_forward, *args, **kwargs)
+
+    capture_with_mode_scope._hcu_auto_capture_patched = True  # type: ignore[attr-defined]
+    manager_cls.capture = capture_with_mode_scope
+    _HOOK_REPORT["cudagraph_capture"] = True
 
 
 def deep_auto_hook_report() -> dict[str, object]:
@@ -1092,12 +1277,15 @@ def install_deepep_auto() -> None:
     with _install_lock:
         if _installed:
             return
+        if os.environ.get("VLLM_HCU_DEEPEP_AUTO_TRACE", "0") == "1":
+            logging.getLogger("hcu_vllm_das").setLevel(logging.INFO)
         _patch_engine_args()
         _patch_moe_parallel_config()
         _patch_communicator()
         _patch_qsa_phase_metadata()
         _patch_runner_dummy_phase()
-        logger.info("DeepEP auto hooks: %s", deep_auto_hook_report())
+        _patch_cudagraph_capture()
+        _trace_log("DeepEP auto hooks: %s", deep_auto_hook_report())
         _installed = True
 
 
@@ -1108,6 +1296,7 @@ __all__ = [
     "claim_ll_buffer_cleanup",
     "choose_deepep_auto_low_latency",
     "deep_auto_hook_report",
+    "engine_auto_ll_capacity",
     "install_deepep_auto",
     "marker_from_config",
     "new_auto_manager",

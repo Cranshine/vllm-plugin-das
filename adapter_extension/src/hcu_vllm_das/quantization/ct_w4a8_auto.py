@@ -11,6 +11,7 @@ interfaces ("DeepEP provides interfaces only").
 from __future__ import annotations
 
 import copy
+import logging
 
 import torch
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase
@@ -24,12 +25,15 @@ from ..moe.ct_w4a8_runtime import (
 )
 from ..qwen4.deepep_auto import (
     AUTO_BACKEND,
-    auto_ll_capacity_from_config,
     choose_deepep_auto_low_latency,
     deep_auto_hook_report,
+    engine_auto_ll_capacity,
     validate_auto_graph_mode,
 )
 from .ct_w4a8_weights import PackedCTWeights
+
+logger = logging.getLogger(__name__)
+_LOGGED_CAPACITIES: set[tuple[object, ...]] = set()
 
 
 class HcuCTW4A8AutoMoEMethod(FusedMoEMethodBase):
@@ -82,15 +86,41 @@ class HcuCTW4A8AutoMoEMethod(FusedMoEMethodBase):
         # Decode-side capacity: old 0.28.1 auto allocated LL with
         # max_num_seqs * (1 + num_speculative_tokens), not the prefill budget.
         self._ll_capacity = min(
-            int(self._capacity), auto_ll_capacity_from_config(config)
+            int(self._capacity), engine_auto_ll_capacity(config)
         )
+        scheduler = config.scheduler_config
+        spec = getattr(config, "speculative_config", None)
+        capacity_key = (
+            getattr(scheduler, "max_num_seqs", None),
+            getattr(scheduler, "max_num_batched_tokens", None),
+            getattr(spec, "num_speculative_tokens", None),
+            self._ll_capacity,
+            self._capacity,
+        )
+        if capacity_key not in _LOGGED_CAPACITIES:
+            _LOGGED_CAPACITIES.add(capacity_key)
+            logger.warning(
+                "DeepEP auto CT capacity: max_num_seqs=%s "
+                "max_num_batched_tokens=%s num_speculative_tokens=%s "
+                "ll_capacity=%s ht_capacity=%s",
+                getattr(scheduler, "max_num_seqs", None),
+                getattr(scheduler, "max_num_batched_tokens", None),
+                getattr(spec, "num_speculative_tokens", None),
+                self._ll_capacity,
+                self._capacity,
+            )
         if self._ll_capacity <= 0:
             raise ValueError("DeepEP auto computed a non-positive LL capacity")
         hooks = deep_auto_hook_report()
-        if not hooks.get("qsa_phase") or not int(hooks.get("runner_dummy", 0)):
+        if (
+            not hooks.get("qsa_phase")
+            or not int(hooks.get("runner_dummy", 0))
+            or not hooks.get("cudagraph_capture")
+        ):
             raise RuntimeError(
                 "Qwen4 DeepEP auto requires the QSA is_prefilling and "
-                f"GPUModelRunner._dummy_run phase hooks; installed={hooks}"
+                "GPUModelRunner._dummy_run phase hooks plus the CudaGraph "
+                f"capture-mode hook; installed={hooks}"
             )
         self._packed = None
         self._failed = False
@@ -198,7 +228,7 @@ class HcuCTW4A8AutoMoEMethod(FusedMoEMethodBase):
         validate_auto_graph_mode(self._config)
         if self._ll_capacity != min(
             int(self._capacity),
-            auto_ll_capacity_from_config(self._config),
+            engine_auto_ll_capacity(self._config),
         ):
             raise RuntimeError(
                 "CT W4A8 auto LL capacity changed after construction"
@@ -263,13 +293,31 @@ class HcuCTW4A8AutoMoEMethod(FusedMoEMethodBase):
                     "allocated in low-latency mode"
                 )
             buffer_rank = getattr(ll_buffer, "rank", None)
-            if buffer_rank is not None and int(buffer_rank) != int(
-                ht_moe.moe_parallel_config.ep_rank
-            ):
+            if buffer_rank is None:
+                raise RuntimeError("DeepEP auto shared buffer has no rank")
+            if int(buffer_rank) != int(ht_moe.moe_parallel_config.ep_rank):
                 raise RuntimeError(
                     "DeepEP auto shared buffer rank disagrees with ep_rank: "
                     f"{buffer_rank} vs {ht_moe.moe_parallel_config.ep_rank}"
                 )
+            buffer_group = getattr(ll_buffer, "group", None)
+            if buffer_group is not None:
+                try:
+                    group_size = (
+                        buffer_group.size()
+                        if callable(getattr(buffer_group, "size", None))
+                        else getattr(buffer_group, "size", None)
+                    )
+                except Exception:
+                    group_size = None
+                if group_size is not None and int(group_size) != int(
+                    ht_moe.moe_parallel_config.ep_size
+                ):
+                    raise RuntimeError(
+                        "DeepEP auto shared buffer group size disagrees with "
+                        f"EP size: {group_size} vs "
+                        f"{ht_moe.moe_parallel_config.ep_size}"
+                    )
             if getattr(ll_prepare, "reset_before_dispatch", False):
                 raise RuntimeError(
                     "DeepEP auto LL prepare has per-layer "
@@ -295,22 +343,23 @@ class HcuCTW4A8AutoMoEMethod(FusedMoEMethodBase):
                     "DeepEP auto LL/HT dispatcher count disagrees with EP size"
                 )
             expert_map = getattr(layer, "expert_map", None)
-            if (
-                expert_map is not None
-                and tuple(expert_map.shape)
-                == (int(self.moe.num_experts),)
+            if expert_map is None or tuple(expert_map.shape) != (
+                int(self.moe.num_experts),
             ):
-                ep_rank = int(ht_moe.moe_parallel_config.ep_rank)
-                num_local = int(self.moe.num_local_experts)
-                expected = [
-                    g % num_local if g // num_local == ep_rank else -1
-                    for g in range(int(self.moe.num_experts))
-                ]
-                if expert_map.tolist() != expected:
-                    raise RuntimeError(
-                        "DeepEP auto expert_map is not the canonical "
-                        "contiguous linear ownership map for this EP rank"
-                    )
+                raise RuntimeError(
+                    "DeepEP auto requires the canonical per-expert expert_map"
+                )
+            ep_rank = int(ht_moe.moe_parallel_config.ep_rank)
+            num_local = int(self.moe.num_local_experts)
+            expected = [
+                g % num_local if g // num_local == ep_rank else -1
+                for g in range(int(self.moe.num_experts))
+            ]
+            if expert_map.tolist() != expected:
+                raise RuntimeError(
+                    "DeepEP auto expert_map is not the canonical "
+                    "contiguous linear ownership map for this EP rank"
+                )
             for delegate in (ll_prepare, ht_prepare):
                 dtype = delegate.topk_indices_dtype()
                 if dtype != torch.int64:
