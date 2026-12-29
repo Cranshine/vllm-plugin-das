@@ -1478,7 +1478,8 @@ def install_deepep_auto() -> None:
         _patch_qsa_phase_metadata()
         _patch_runner_dummy_phase()
         _patch_cudagraph_capture()
-        _patch_step_trace()
+        if os.environ.get("VLLM_HCU_DEEPEP_AUTO_TRACE", "0") == "1":
+            _patch_step_trace()
         _trace_log("DeepEP auto hooks: %s", deep_auto_hook_report())
         _installed = True
 
