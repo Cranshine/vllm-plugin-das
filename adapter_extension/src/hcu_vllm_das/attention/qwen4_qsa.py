@@ -370,6 +370,15 @@ def install():
                 width = (max_seq_len + 15) // 16 * 16
                 logical_indices = logical_indices[:, :width]
             attention_query, attention_output = query[:n], output[:n]
+            if n >= 4096 and hasattr(self, "_hcu_dmtp_rows"):
+                step = self._hcu_dmtp_rows.get()
+                if step is not None and step.read(
+                    vendor, attention_query, key_cache, value_cache, logical_indices,
+                    attn_metadata.block_table, token_to_req, attention_output,
+                    k_scale=layer._k_scale, v_scale=layer._v_scale,
+                    kv_cache_dtype=self.kv_cache_dtype,
+                ):
+                    return output
             start = 0
             use_mmac = False
             stable = getattr(self, "_stable_prefix", False)

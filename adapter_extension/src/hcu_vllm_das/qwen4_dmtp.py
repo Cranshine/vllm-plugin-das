@@ -1386,6 +1386,8 @@ def _patch_dflash2_model_and_speculator() -> None:
 
             # 2) Load Native MTP 1-layer draft model & record ONLY its 1 QSA layer
             self.mtp_helper.load_model(target_model)
+            from .qwen4.dmtp_sampled_read import install_sampled_read
+            install_sampled_read(self.mtp_helper, self.vllm_config)
             self.mtp_helper.draft_attn_layer_names = (
                 set(self.mtp_helper.draft_attn_layer_names) - dflash_layers
             )
