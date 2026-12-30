@@ -13,7 +13,7 @@ from .low_latency_int8_head import (
 )
 
 
-def draft_head_copy(target):
+def draft_head_copy(target, *, warm_m3=False):
     methods = {
         UnquantizedEmbeddingMethod: Int8DecodeLMHeadMethod,
         DecodeLMHeadMethod: Int8DecodeLMHeadMethod,
@@ -49,6 +49,12 @@ def draft_head_copy(target):
     if os.getenv('HCU_QWEN4_DRAFT_CASCADE', '0') != '0':
         from .low_latency_draft_cascade import configure_private_head
         configure_private_head(head, target)
+    if (warm_m3 and getattr(head, "_hcu_private_gfx936_draft", False)
+            and os.getenv("HCU_QWEN4_DRAFT_INT4_HEAD", "0") == "0"
+            and os.getenv("HCU_QWEN4_DRAFT_VOCAB_LIMIT", "0") == "0"
+            and os.getenv("HCU_QWEN4_DRAFT_CASCADE", "0") == "0"):
+        from .low_latency_int8_head import _warm_private_draft_head
+        _warm_private_draft_head(head)
     return head
 
 
@@ -84,8 +90,11 @@ def install_draft_int8_head():
         "tensor_parallel_size", "pipeline_parallel_size", "data_parallel_size"
     )):
         return False
+    # Use the outer profile, not the one-step MTP helper's inner config.
+    # An eager prefill-only MTP deployment does not need this specialization.
+    warm_m3 = getattr(config.speculative_config, "method", None) == "dflash"
     if not hasattr(utils, "share_target_lm_head"):
-        return _install_033_draft_head(utils)
+        return _install_033_draft_head(utils, warm_m3=warm_m3)
     original = utils.share_target_lm_head
     if getattr(original, "_hcu_draft_int8", False):
         return True
@@ -101,7 +110,7 @@ def install_draft_int8_head():
             or quantization is not None
         ):
             return head
-        private_head = draft_head_copy(head)
+        private_head = draft_head_copy(head, warm_m3=warm_m3)
         draft_model.lm_head = private_head
         from vllm.logger import init_logger
         init_logger("vllm.hcu_qwen4").info(
@@ -114,7 +123,7 @@ def install_draft_int8_head():
     return True
 
 
-def _install_033_draft_head(utils):
+def _install_033_draft_head(utils, *, warm_m3=False):
     """Retain private draft quantization around 0.33's native loading path."""
     import sys
 
@@ -138,7 +147,7 @@ def _install_033_draft_head(utils):
         target_head = utils.get_target_lm_head(target_model, language_model)
         if target_head is None or getattr(draft, "lm_head", None) is not target_head:
             return draft
-        private_head = draft_head_copy(target_head)
+        private_head = draft_head_copy(target_head, warm_m3=warm_m3)
         draft.lm_head = private_head
         # Preserve the native loader's per-layer shared-head wiring as well.
         layers = getattr(draft.model, "layers", ())
