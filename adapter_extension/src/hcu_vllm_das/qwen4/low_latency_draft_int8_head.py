@@ -49,10 +49,19 @@ def draft_head_copy(target):
     if os.getenv('HCU_QWEN4_DRAFT_CASCADE', '0') != '0':
         from .low_latency_draft_cascade import configure_private_head
         configure_private_head(head, target)
+    if (getattr(target, "_hcu_warm_draft_m3", False)
+            and getattr(head, "_hcu_private_gfx936_draft", False)
+            and os.getenv("HCU_QWEN4_DRAFT_INT4_HEAD", "0") == "0"
+            and os.getenv("HCU_QWEN4_DRAFT_VOCAB_LIMIT", "0") == "0"
+            and os.getenv("HCU_QWEN4_DRAFT_CASCADE", "0") == "0"):
+        from .low_latency_int8_head import _warm_private_draft_head
+        _warm_private_draft_head(head)
     return head
 
 
-def install_draft_int8_head():
+def install_draft_int8_head(target_head=None):
+    if target_head is not None:
+        target_head._hcu_warm_draft_m3 = False
     if os.getenv("HCU_QWEN4_INT8_LM_HEAD", "0") != "draft":
         return False
     from vllm.config import get_current_vllm_config_or_none
@@ -64,7 +73,8 @@ def install_draft_int8_head():
 
     config = get_current_vllm_config_or_none()
     import torch
-    if torch.cuda.get_device_properties(0).gcnArchName.split(":", 1)[0] == "gfx936":
+    gfx936 = torch.cuda.get_device_properties(0).gcnArchName.split(":", 1)[0] == "gfx936"
+    if gfx936:
         from .ct_w4a8 import Qwen4CTW4A8Config
         if (os.getenv("HCU_QWEN4_GFX936_DRAFT_INT8_HEAD", "0") != "1"
                 or config is None or type(config.quant_config) is not Qwen4CTW4A8Config
@@ -84,6 +94,13 @@ def install_draft_int8_head():
         "tensor_parallel_size", "pipeline_parallel_size", "data_parallel_size"
     )):
         return False
+    # The wrappers outlive individual models. Save the outer profile on each
+    # target before the idempotent install; the inner loader sees one-step MTP.
+    if gfx936 and target_head is not None:
+        target_head._hcu_warm_draft_m3 = (
+            getattr(config.speculative_config, "method", None) == "dflash"
+            and getattr(getattr(config, "scheduler_config", None), "max_num_seqs", 0) >= 3
+        )
     if not hasattr(utils, "share_target_lm_head"):
         return _install_033_draft_head(utils)
     original = utils.share_target_lm_head

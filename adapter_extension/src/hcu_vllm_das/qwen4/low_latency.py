@@ -223,7 +223,7 @@ def enable_qwen4_decode_lm_head(module, dtype):
             enable_gdn_output(module, dtype)
         if os.getenv("HCU_QWEN4_GFX936_DRAFT_INT8_HEAD", "0") == "1":
             from .low_latency_draft_int8_head import install_draft_int8_head
-            install_draft_int8_head()
+            install_draft_int8_head(getattr(module, "lm_head", None))
     if arch != "gfx938":
         return
     from vllm.logger import init_logger

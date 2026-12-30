@@ -93,6 +93,18 @@ def prepare_loaded_head(layer):
     layer.register_buffer("_hcu_head_int8_scale", s, persistent=False)
 
 
+def _warm_private_draft_head(layer):
+    # Graph capture normally visits 1, 2 and 4 requests. The tail at three
+    # requests has a separate constexpr M in the packed vocabulary kernel.
+    # Go through runtime dispatch to keep its tile and scale ABI in sync.
+    if (not getattr(layer, "_hcu_private_gfx936_draft", False)
+            or not _gfx936_draft_profile or torch.cuda.is_current_stream_capturing()):
+        return
+    weight = layer.weight
+    _decode_int8_head(weight.new_zeros((3, 2048)), weight,
+                      layer._hcu_head_int8_weight, layer._hcu_head_int8_scale)
+
+
 class _Int8HeadMixin:
     def process_weights_after_loading(self, layer):
         super().process_weights_after_loading(layer)

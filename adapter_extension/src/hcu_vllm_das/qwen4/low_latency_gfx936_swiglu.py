@@ -77,6 +77,25 @@ direct_register_custom_op("hcu_qwen4_gfx936_shared_silu", shared_silu,
                           fake_impl=_fake)
 
 
+def _warm_shared_silu(context, weight):
+    # A maximum-size dummy pass gets B=2048, while short decode gets B=256.
+    # One aligned 1024-row input covers the missing B=512 specialization;
+    # ROWS is not constexpr on this exact-grid path.
+    if not _EXACT_GRID or weight is None or not weight.is_cuda:
+        return
+    p = context.parallel_config
+    arches = getattr(context.model_config.hf_config, "architectures", None) or ()
+    if (p.tensor_parallel_size != 1 or p.pipeline_parallel_size != 1
+            or p.data_parallel_size != 1 or p.enable_expert_parallel
+            or "Qwen4ExpForConditionalGeneration" not in arches
+            or context.scheduler_config.max_num_batched_tokens < 1024
+            or torch.cuda.is_current_stream_capturing()):
+        return
+    from .ct_w4a8 import Qwen4CTW4A8Config
+    if type(context.quant_config) is Qwen4CTW4A8Config:
+        shared_silu(torch.zeros((1024, 1024), dtype=torch.bfloat16, device=weight.device))
+
+
 def enable_shared_silu(module, dtype):
     from vllm import envs
     from vllm.config import get_current_vllm_config_or_none
@@ -99,6 +118,7 @@ def enable_shared_silu(module, dtype):
         return activation._hcu_shared_silu_original(x)
 
     count = 0
+    warm_weight = None
     for mlp in module.modules():
         if (type(mlp) is not Qwen3NextMLP
                 or type(getattr(mlp, "act_fn", None)) is not SiluAndMul
@@ -116,6 +136,8 @@ def enable_shared_silu(module, dtype):
         activation._hcu_shared_silu_original = activation._forward_method
         activation._forward_method = MethodType(forward, activation)
         count += 1
+        warm_weight = getattr(up, "weight", None)
+    _warm_shared_silu(context, warm_weight)
     from vllm.logger import init_logger
     init_logger("vllm.hcu_qwen4").info(
         "Enabled opt-in gfx936 fixed-width BF16 shared SwiGLU on %d MLPs", count)
