@@ -37,12 +37,29 @@ def module(monkeypatch, name, **attrs):
 def head(monkeypatch):
     class Processor:
         head_dtype = None
+        scale = 1.0
+        soft_cap = None
+        org_vocab_size = 3
+        bucket = ('bucket', 'bucket', 'bucket', 'padding')
 
         def _apply_head(self, *args):
-            return 'bucket'
+            return self.bucket
 
-        def get_top_tokens(self, *args):
-            return 'tokens'
+        def _get_logits(self, x, h, bias, skip_gather=False):
+            return 'core', self._apply_head(h, x, bias), skip_gather
+
+        def get_top_tokens(self, h, x, bias=None):
+            return 'top1', self._apply_head(h, x, bias)
+
+        def get_top_k_tokens(self, h, x, k, bias=None):
+            return 'topk', k, self._apply_head(h, x, bias)
+
+    class Logits(tuple):
+        def __getitem__(self, idx):
+            assert idx[0] is Ellipsis
+            return super().__getitem__(idx[1])
+
+    Processor.bucket = Logits(Processor.bucket)
 
     class Model:
         def __init__(self):
@@ -63,18 +80,21 @@ def head(monkeypatch):
     module(monkeypatch, 'vllm.models.qwen4_exp.amd.mtp', Qwen4ExpMTP=Draft)
     monkeypatch.setenv('VLLM_HCU_SKINNY_LM_HEAD', '1')
     monkeypatch.setenv('HCU_QWEN4_GFX936_BF16_HEAD_LOCAL_OUT', '0')
-    ops = NS(skinny_lm_head_gemm=lambda *a: 'skinny')
+    ops = NS(skinny_lm_head_gemm=lambda *a: 'skinny',
+             skinny_lm_head_argmax=lambda *a: (None, 'fused'))
     api = functions(
         'qwen4_skinny_lm_head.py', 'install_skinny_lm_head', '_use_target_local2',
         '_is_eligible_bf16_lm_head', '_bind_qwen4_processor',
         _select_gemm_variant=lambda m, n: 9, _select_argmax_cfg=lambda m, n: (0, 0),
+        _DP2_LM_HEAD_COMM=None,
         _register_custom_ops=lambda *a: None, _install_dp2_draft_lockstep_hooks=lambda: None,
         _load_skinny_lm_head_lib=lambda: (None, None, object()), logger=NS(info=lambda *a: None),
         torch=NS(bfloat16='bf16', Tensor=object, ops=NS(hcu_das_qwen4=ops)),
     )
     w = NS(dtype='bf16', dim=lambda: 2, shape=(248320, 2048), device=0,
            is_contiguous=lambda: True)
-    h = NS(weight=w, tp_size=1, _hcu_gfx936_bf16_head_buckets=True, quant_method=object())
+    h = NS(weight=w, tp_size=1, _hcu_gfx936_bf16_head_buckets=True, quant_method=object(),
+           shard_indices=NS(num_org_vocab_padding=0, org_vocab_start_index=0))
     x = NS(dtype='bf16', is_cuda=True, device=0, shape=(84, 2048),
            stride=lambda i: (2048, 1)[i], numel=lambda: 84 * 2048)
     return api, Target, Draft, h, x
@@ -94,8 +114,30 @@ def test_target_only(head, monkeypatch, local_out):
         x.shape = (m, 2048)
         x.numel = lambda: m * 2048
         enabled = local_out in (None, '0') and m in (84, 88)
-        assert t._apply_head(h, x, None) == ('bucket' if enabled else 'skinny')
-        assert d._apply_head(h, x, None) == 'skinny'
+        for skip in (False, True):
+            baseline = ('core', 'skinny', skip)
+            expected = t.bucket if skip else ('bucket',) * 3
+            assert t._get_logits(x, h, None, skip) == (expected if enabled else baseline)
+            assert d._get_logits(x, h, None, skip) == baseline
+
+
+@pytest.mark.parametrize('m', [84, 88])
+def test_token_only_keeps_baseline_on_shared_head(head, monkeypatch, m):
+    api, target, draft, h, x = head
+    api.install_skinny_lm_head()
+    x.shape, x.numel = (m, 2048), lambda: m * 2048
+    t, d = target().logits_processor, draft().logits_processor
+    for processor in (t, d):
+        assert processor.get_top_tokens(h, x) == ('top1', 'skinny')
+        assert processor.get_top_k_tokens(h, x, 2) == ('topk', 2, 'skinny')
+    monkeypatch.setitem(api.install_skinny_lm_head.__globals__, '_select_argmax_cfg',
+                        lambda m, n: (1, 1))
+    for processor in (t, d):
+        assert processor.get_top_tokens(h, x) == 'fused'
+        processor.scale = 2.0
+        assert processor.get_top_tokens(h, x) == ('top1', 'skinny')
+    t.bucket = None
+    assert t._get_logits(x, h, None) is None
 
 
 @pytest.mark.parametrize('field,value', [
@@ -118,7 +160,7 @@ def test_target_needs_aiter(head, monkeypatch):
                         lambda: (None, None, None))
     api.install_skinny_lm_head()
     for model in (target, draft):
-        assert model().logits_processor._apply_head(h, x, None) == 'skinny'
+        assert model().logits_processor._get_logits(x, h, None) == ('core', 'skinny', False)
 
 
 def test_target_rejects_other_vocab_and_dtype_override(head):

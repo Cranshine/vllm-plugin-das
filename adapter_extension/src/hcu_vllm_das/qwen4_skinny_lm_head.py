@@ -566,7 +566,8 @@ def _install_dp2_draft_lockstep_hooks() -> None:
     TargetDependentARSpeculator._generate_draft = patched_generate_draft
 
 
-def _bind_qwen4_processor(model_cls, processor_cls, apply_head, get_top_tokens):
+def _bind_qwen4_processor(model_cls, processor_cls, apply_head, get_top_tokens,
+                          get_logits=None):
     init = model_cls.__init__
     if getattr(init, "_hcu_skinny_lm_head", False):
         return
@@ -578,6 +579,8 @@ def _bind_qwen4_processor(model_cls, processor_cls, apply_head, get_top_tokens):
         if type(processor) is processor_cls:
             processor._apply_head = apply_head.__get__(processor)
             processor.get_top_tokens = get_top_tokens.__get__(processor)
+            if get_logits is not None:
+                processor._get_logits = get_logits.__get__(processor)
             processor._hcu_skinny_lm_head = True
 
     init_with_skinny._hcu_skinny_lm_head = True
@@ -713,21 +716,28 @@ def install_skinny_lm_head() -> None:
                 return top_tokens.squeeze(-1).to(torch.int64)
         return orig_get_top_tokens(self, lm_head, hidden_states, embedding_bias)
 
-    # Bind by processor role, not by weight identity: target and draft can
-    # share a head. Token-only selection continues to use the existing path.
-    target_apply = patched_apply_head
+    # Core top-1 fallback and top-k also call _apply_head. Keep that method
+    # unchanged even on the target, and specialize only full logits.
+    target_logits = None
+    orig_get_logits = getattr(LogitsProcessor, "_get_logits", None)
     if (
         aiter_skinny is not None
+        and orig_get_logits is not None
         and os.getenv("HCU_QWEN4_GFX936_BF16_HEAD_LOCAL_OUT", "0") == "0"
     ):
-        @functools.wraps(orig_apply_head)
-        def target_apply(self, lm_head, hidden_states, embedding_bias):
-            if _use_target_local2(self, lm_head, hidden_states, embedding_bias):
-                return orig_apply_head(self, lm_head, hidden_states, embedding_bias)
-            return patched_apply_head(self, lm_head, hidden_states, embedding_bias)
+        @functools.wraps(orig_get_logits)
+        def target_logits(self, hidden_states, lm_head, embedding_bias, skip_gather=False):
+            if not _use_target_local2(self, lm_head, hidden_states, embedding_bias):
+                return orig_get_logits(self, hidden_states, lm_head, embedding_bias, skip_gather)
+            # TP1 needs no collective. Leave scaling and soft-cap to forward.
+            logits = orig_apply_head(self, lm_head, hidden_states, embedding_bias)
+            if skip_gather or logits is None:
+                return logits
+            return logits[..., : self.org_vocab_size]
 
     _bind_qwen4_processor(
-        Qwen4ExpForCausalLM, LogitsProcessor, target_apply, patched_get_top_tokens
+        Qwen4ExpForCausalLM, LogitsProcessor, patched_apply_head, patched_get_top_tokens,
+        get_logits=target_logits,
     )
     _bind_qwen4_processor(
         Qwen4ExpMTP, LogitsProcessor, patched_apply_head, patched_get_top_tokens
