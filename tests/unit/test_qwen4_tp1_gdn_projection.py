@@ -38,7 +38,7 @@ def dense(monkeypatch):
               num_actual_tokens=16, spec_sequence_masks=object(),
               spec_state_indices_tensor=NS(shape=(4, 4)),
               spec_query_start_loc=NS(shape=(5,)), num_accepted_tokens=NS(shape=(4,)))
-    ctx = NS(attn_metadata={'qkvz': meta})
+    ctx = NS(attn_metadata={'qkvz': meta}, cudagraph_runtime_mode=NS(name='NONE'))
     module(monkeypatch, 'vllm.forward_context', get_forward_context=lambda: ctx,
            is_forward_context_available=lambda: True)
     api = functions(
@@ -78,11 +78,45 @@ def test_only_full_shape(dense):
     ('spec_state_indices_tensor', NS(shape=(4, 3))),
     ('num_accepted_tokens', NS(shape=(3,))), ('spec_query_start_loc', NS(shape=(4,))),
 ])
-def test_mixed_padded_or_missing_metadata(dense, field, invalid):
+def test_host_dispatch_rejects_mixed_padded_or_missing_metadata(dense, field, invalid):
     api, meta = dense
     setattr(meta, field, invalid)
     assert run(api) == 'existing'
     delattr(meta, field)
+    assert run(api) == 'existing'
+
+
+@pytest.mark.parametrize('mode', ['PIECEWISE', 'FULL_AND_PIECEWISE', 'UNKNOWN', None])
+def test_reusable_mixed_graph_never_captures_mmac(dense, mode):
+    # max_num_seqs=4: a PIECEWISE M16 dummy is also four full K3
+    # requests, even when the real replay will include a prefill.
+    api, meta = dense
+    assert api._full_spec_m16(meta)
+    ctx = sys.modules['vllm.forward_context'].get_forward_context()
+    if mode is None:
+        del ctx.cudagraph_runtime_mode
+    else:
+        ctx.cudagraph_runtime_mode = NS(name=mode)
+    assert run(api) == 'existing'
+
+
+@pytest.mark.parametrize('mode', ['NONE', 'FULL'])
+def test_full_graph_capacity_and_host_c3_are_distinct(dense, mode):
+    api, meta = dense
+    ctx = sys.modules['vllm.forward_context'].get_forward_context()
+    ctx.cudagraph_runtime_mode = NS(name=mode)
+    # FULL capture records the M16 projection. Only a fresh host dispatch
+    # checks real C3 metadata; padding does not rerun Python on graph replay.
+    assert run(api) == ('mmac', 64, 4)
+    meta.num_spec_decodes = 3
+    assert run(api, m=12) == 'existing'
+    assert run(api, m=16) == 'existing'
+
+
+def test_missing_forward_context_keeps_existing_kernel(dense, monkeypatch):
+    api, _ = dense
+    ctx = sys.modules['vllm.forward_context']
+    monkeypatch.setattr(ctx, 'is_forward_context_available', lambda: False)
     assert run(api) == 'existing'
 
 

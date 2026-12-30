@@ -134,8 +134,14 @@ def gdn_mmac(q: torch.Tensor, w: torch.Tensor, qs: torch.Tensor,
             and _valid_inputs(q, w, qs, ws, dtype)):
         from vllm.forward_context import get_forward_context, is_forward_context_available
         if is_forward_context_available():
-            metadata = get_forward_context().attn_metadata
-            if isinstance(metadata, dict) and _full_spec_m16(metadata.get(prefix)):
+            ctx = get_forward_context()
+            # PIECEWISE can capture a 4x4 dummy batch and replay mixed requests
+            # without re-entering Python. V2 captures FULL under NONE; its M16
+            # uniform decode graph can also replay 12 live rows plus padding.
+            mode = getattr(ctx, 'cudagraph_runtime_mode', None)
+            metadata = getattr(ctx, 'attn_metadata', None)
+            if (getattr(mode, 'name', None) in ('NONE', 'FULL')
+                    and isinstance(metadata, dict) and _full_spec_m16(metadata.get(prefix))):
                 return _project(q, w, qs, ws, dtype, ('mmac', 64, 4))
     return dense_mm(q, w, qs, ws, dtype)
 
