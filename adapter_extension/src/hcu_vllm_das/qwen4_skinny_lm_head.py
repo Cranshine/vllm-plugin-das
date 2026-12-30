@@ -344,6 +344,21 @@ def _is_eligible_bf16_lm_head(
     )
 
 
+def _use_target_local2(processor, lm_head, hidden_states, embedding_bias) -> bool:
+    # Only enable_bf16_head sets this marker, after checking gfx936, W4A8,
+    # LoRA, EP and the installed BF16 projection. Never infer it from M alone.
+    return (
+        hidden_states.shape in ((84, 2048), (88, 2048))
+        and getattr(lm_head, "tp_size", None) == 1
+        and getattr(lm_head, "_hcu_gfx936_bf16_head_buckets", False)
+        and _is_eligible_bf16_lm_head(processor, lm_head, hidden_states, embedding_bias)
+        and lm_head.weight.shape == (248320, 2048)
+        and hidden_states.device == lm_head.weight.device
+        and hidden_states.stride(1) == 1
+        and hidden_states.stride(0) >= 2048
+    )
+
+
 def _can_split_vocab(valid_n: int) -> bool:
     return valid_n >= 131072 and valid_n % 256 == 0
 
@@ -551,7 +566,8 @@ def _install_dp2_draft_lockstep_hooks() -> None:
     TargetDependentARSpeculator._generate_draft = patched_generate_draft
 
 
-def _bind_qwen4_processor(model_cls, processor_cls, apply_head, get_top_tokens):
+def _bind_qwen4_processor(model_cls, processor_cls, apply_head, get_top_tokens,
+                          get_logits=None):
     init = model_cls.__init__
     if getattr(init, "_hcu_skinny_lm_head", False):
         return
@@ -563,6 +579,8 @@ def _bind_qwen4_processor(model_cls, processor_cls, apply_head, get_top_tokens):
         if type(processor) is processor_cls:
             processor._apply_head = apply_head.__get__(processor)
             processor.get_top_tokens = get_top_tokens.__get__(processor)
+            if get_logits is not None:
+                processor._get_logits = get_logits.__get__(processor)
             processor._hcu_skinny_lm_head = True
 
     init_with_skinny._hcu_skinny_lm_head = True
@@ -698,9 +716,31 @@ def install_skinny_lm_head() -> None:
                 return top_tokens.squeeze(-1).to(torch.int64)
         return orig_get_top_tokens(self, lm_head, hidden_states, embedding_bias)
 
-    for cls in (Qwen4ExpForCausalLM, Qwen4ExpMTP):
-        _bind_qwen4_processor(
-            cls, LogitsProcessor, patched_apply_head, patched_get_top_tokens
-        )
+    # Core top-1 fallback and top-k also call _apply_head. Keep that method
+    # unchanged even on the target, and specialize only full logits.
+    target_logits = None
+    orig_get_logits = getattr(LogitsProcessor, "_get_logits", None)
+    if (
+        aiter_skinny is not None
+        and orig_get_logits is not None
+        and os.getenv("HCU_QWEN4_GFX936_BF16_HEAD_LOCAL_OUT", "0") == "0"
+    ):
+        @functools.wraps(orig_get_logits)
+        def target_logits(self, hidden_states, lm_head, embedding_bias, skip_gather=False):
+            if not _use_target_local2(self, lm_head, hidden_states, embedding_bias):
+                return orig_get_logits(self, hidden_states, lm_head, embedding_bias, skip_gather)
+            # TP1 needs no collective. Leave scaling and soft-cap to forward.
+            logits = orig_apply_head(self, lm_head, hidden_states, embedding_bias)
+            if skip_gather or logits is None:
+                return logits
+            return logits[..., : self.org_vocab_size]
+
+    _bind_qwen4_processor(
+        Qwen4ExpForCausalLM, LogitsProcessor, patched_apply_head, patched_get_top_tokens,
+        get_logits=target_logits,
+    )
+    _bind_qwen4_processor(
+        Qwen4ExpMTP, LogitsProcessor, patched_apply_head, patched_get_top_tokens
+    )
     _install_dp2_draft_lockstep_hooks()
     logger.info("Enabled skinny_lm_head for Qwen4 target and MTP instances")
