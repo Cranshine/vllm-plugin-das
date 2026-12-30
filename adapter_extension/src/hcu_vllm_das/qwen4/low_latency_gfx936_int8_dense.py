@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in gfx936 CT dense INT8 projection for concrete decode rows 1..4.
+"""gfx936 CT dense INT8 projection for decode rows 1..4 and GDN M16.
 
 Retain native activation quantization, loaded INT8 weights/channel scales and
 native scaled-MM fallback. Dispatch lives inside an opaque op so broad symbolic
@@ -71,16 +71,24 @@ def _profile(m, k, n):
     return None
 
 
-def dense_mm(q: torch.Tensor, w: torch.Tensor, qs: torch.Tensor,
-             ws: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    valid = (q.ndim == w.ndim == 2 and q.dtype == w.dtype == torch.int8
+def _valid_inputs(q, w, qs, ws, dtype):
+    return (q.ndim == w.ndim == 2 and q.dtype == w.dtype == torch.int8
              and q.is_cuda and q.is_contiguous() and w.stride() == (1, w.shape[0])
              and q.shape[1] == w.shape[0] and dtype == torch.bfloat16
              and qs.dtype == ws.dtype == torch.float32
              and qs.shape == (q.shape[0], 1) and ws.shape == (w.shape[1], 1)
              and qs.is_contiguous() and ws.is_contiguous()
              and q.device == w.device == qs.device == ws.device)
+
+
+def dense_mm(q: torch.Tensor, w: torch.Tensor, qs: torch.Tensor,
+             ws: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    valid = _valid_inputs(q, w, qs, ws, dtype)
     selected = _profile(q.shape[0], q.shape[1], w.shape[1]) if valid else None
+    return _project(q, w, qs, ws, dtype, selected)
+
+
+def _project(q, w, qs, ws, dtype, selected):
     mode = 'capture' if q.is_cuda and torch.cuda.is_current_stream_capturing() else 'eager'
     if selected is None:
         _calls[(mode, 'native', int(q.shape[0]), int(q.shape[1]), int(w.shape[1]))] += 1
@@ -90,7 +98,10 @@ def dense_mm(q: torch.Tensor, w: torch.Tensor, qs: torch.Tensor,
     n = w.shape[1]
     out = torch.empty((m, n), device=q.device, dtype=dtype)
     _calls[(mode, kind, m, k, n)] += 1
-    native_epilogue = os.getenv('HCU_QWEN4_GFX936_INT8_DENSE_NATIVE_EPILOGUE', '0') == '1'
+    # Native scaled-MM at M16 uses (acc * qs) * ws. Reassociating scales
+    # as in the M1..4 path changes BF16 rounding, even with identical INT32 dots.
+    native_epilogue = (m <= 4 and os.getenv(
+        'HCU_QWEN4_GFX936_INT8_DENSE_NATIVE_EPILOGUE', '0') == '1')
     if kind == 'packed':
         _gfx936_dense_packed[(triton.cdiv(n, bn),)](
             q.view(torch.int32), w.t().view(torch.int32), qs, ws, out,
@@ -104,14 +115,52 @@ def dense_mm(q: torch.Tensor, w: torch.Tensor, qs: torch.Tensor,
     return out
 
 
+def _full_spec_m16(meta):
+    # Inspect host metadata only. No device reads or synchronization in capture.
+    return (getattr(meta, 'num_prefills', None) == 0
+            and getattr(meta, 'num_decodes', None) == 0
+            and getattr(meta, 'num_spec_decodes', None) == 4
+            and getattr(meta, 'num_actual_tokens', None) == 16
+            and getattr(meta, 'spec_sequence_masks', None) is not None
+            and getattr(getattr(meta, 'spec_state_indices_tensor', None), 'shape', None) == (4, 4)
+            and getattr(getattr(meta, 'spec_query_start_loc', None), 'shape', None) == (5,)
+            and getattr(getattr(meta, 'num_accepted_tokens', None), 'shape', None) == (4,))
+
+
+def gdn_mmac(q: torch.Tensor, w: torch.Tensor, qs: torch.Tensor,
+             ws: torch.Tensor, dtype: torch.dtype, prefix: str) -> torch.Tensor:
+    # Pure projection only: state updates, token masks and rollback stay in GDN.
+    if (q.shape == (16, 2048) and w.shape == (2048, 12288)
+            and _valid_inputs(q, w, qs, ws, dtype)):
+        from vllm.forward_context import get_forward_context, is_forward_context_available
+        if is_forward_context_available():
+            ctx = get_forward_context()
+            # PIECEWISE can capture a 4x4 dummy batch and replay mixed requests
+            # without re-entering Python. V2 captures FULL under NONE; its M16
+            # uniform decode graph can also replay 12 live rows plus padding.
+            mode = getattr(ctx, 'cudagraph_runtime_mode', None)
+            metadata = getattr(ctx, 'attn_metadata', None)
+            if (getattr(mode, 'name', None) in ('NONE', 'FULL')
+                    and isinstance(metadata, dict) and _full_spec_m16(metadata.get(prefix))):
+                return _project(q, w, qs, ws, dtype, ('mmac', 64, 4))
+    return dense_mm(q, w, qs, ws, dtype)
+
+
+def _gdn_fake(q, w, qs, ws, dtype, prefix):
+    return _fake(q, w, qs, ws, dtype)
+
+
 def _fake(q, w, qs, ws, dtype):
     return torch.empty((q.shape[0], w.shape[1]), device=q.device, dtype=dtype)
 
 
 direct_register_custom_op('hcu_qwen4_gfx936_int8_dense', dense_mm, fake_impl=_fake)
+direct_register_custom_op('hcu_qwen4_gfx936_gdn_mmac', gdn_mmac, fake_impl=_gdn_fake)
 
 
 class Gfx936DecodeInt8Kernel(TritonInt8ScaledMMLinearKernel):
+    _hcu_gdn_prefix = None
+
     def apply_weights(self, layer, x, bias=None):
         w, ws, ins, izp, azp = self._get_layer_params(layer)
         if (x.ndim != 2 or x.dtype != torch.bfloat16 or not x.is_cuda
@@ -125,6 +174,9 @@ class Gfx936DecodeInt8Kernel(TritonInt8ScaledMMLinearKernel):
         q, qs, zp = ops.scaled_int8_quant(x.contiguous(), None, None, symmetric=True)
         if zp is not None:
             raise RuntimeError('Unexpected asymmetric gfx936 CT dense quantization')
+        if self._hcu_gdn_prefix is not None:
+            return torch.ops.vllm.hcu_qwen4_gfx936_gdn_mmac(
+                q, w, qs, ws, x.dtype, self._hcu_gdn_prefix)
         return torch.ops.vllm.hcu_qwen4_gfx936_int8_dense(q, w, qs, ws, x.dtype)
 
 
@@ -143,6 +195,37 @@ def admitted(context, dtype, arch, batch_invariant=False):
             and getattr(p, 'decode_context_parallel_size', 1) == 1
             and not getattr(p, 'use_ubatching', False)
             and any(a in arches for a in ('Qwen4ExpForConditionalGeneration', 'Qwen4ExpMTP')))
+
+
+def _enable_gdn_m16(module):
+    try:
+        from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+            QwenGatedDeltaNetAttention,
+        )
+    except ImportError:
+        # Other Core versions need not expose this specific GDN implementation.
+        return 0
+
+    count = 0
+    for layer in module.modules():
+        if not isinstance(layer, QwenGatedDeltaNetAttention):
+            continue
+        qkv = getattr(layer, 'in_proj_qkvz', None)
+        kernel = getattr(getattr(qkv, 'scheme', None), 'kernel', None)
+        if (type(kernel) is Gfx936DecodeInt8Kernel
+                and getattr(layer, 'tp_size', None) == 1
+                and getattr(layer, 'num_k_heads', None) == 16
+                and getattr(layer, 'num_v_heads', None) == 32
+                and getattr(layer, 'head_k_dim', None) == 128
+                and getattr(layer, 'head_v_dim', None) == 128
+                and getattr(layer, 'gqa_interleaved_layout', None) is False
+                and getattr(layer, 'enable_fused_gdn_spec_decode', False)
+                and isinstance(getattr(layer, 'prefix', None), str)
+                and getattr(getattr(qkv, 'weight', None), 'shape', None)
+                in ((12288, 2048), (2048, 12288))):
+            kernel._hcu_gdn_prefix = layer.prefix
+            count += 1
+    return count
 
 
 def enable_dense(module, dtype):
@@ -179,7 +262,14 @@ def enable_dense(module, dtype):
                 scheme.kernel = Gfx936DecodeInt8Kernel(kernel.config, kernel.layer_param_names)
                 count += 1
     from vllm.logger import init_logger
-    init_logger('vllm.hcu_qwen4').info('Enabled opt-in gfx936 CT dense INT8 on %d layers', count)
+    logger = init_logger('vllm.hcu_qwen4')
+    logger.info('Enabled opt-in gfx936 CT dense INT8 on %d layers', count)
+    spec = getattr(get_current_vllm_config_or_none(), 'speculative_config', None)
+    if (count and getattr(spec, 'num_speculative_tokens', None) == 3
+            and os.getenv('HCU_QWEN4_GFX936_INT8_DENSE_NATIVE_EPILOGUE', '0') == '1'):
+        gdn = _enable_gdn_m16(module)
+        if gdn:
+            logger.info('Enabled gfx936 GDN QKVZ MMAC M16 BN64 on %d layers', gdn)
 
 
 def audit():
