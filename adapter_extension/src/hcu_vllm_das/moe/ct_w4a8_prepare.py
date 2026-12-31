@@ -3,6 +3,7 @@
 from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
+import os
 import torch
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fused_moe import modular_kernel as mk
@@ -111,6 +112,17 @@ class HcuCTHTPrepareAndFinalize(DeepEPHTPrepareAndFinalize):
 
         def receive():
             x, scale, meta, ids, weights = receiver()
+            if os.environ.get("VLLM_HCU_DEEPEP_AUTO_TRACE", "0") == "1":
+                try:
+                    from hcu_vllm_das.qwen4.deepep_auto import trace_ht_receive
+
+                    trace_ht_receive(
+                        int(a1.shape[0]),
+                        int(x.shape[0]),
+                        int(topk_ids.shape[1]),
+                    )
+                except Exception:
+                    pass
             if isinstance(meta, FixedHTInt8ExpertTokens):
                 return x, scale, meta, ids, weights
             q, scale = _quantize_ht_rows(x)
@@ -199,6 +211,10 @@ class HcuCTLLPrepareAndFinalize(DeepEPLLPrepareAndFinalize):
                  preserve_agrs_quantization=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.reset_before_dispatch = reset_before_dispatch
+        # DeepEP auto shares this LL buffer with HT; clean once per forward
+        # (claimed through the current ForwardContext) before the first LL
+        # dispatch, instead of adding an EP barrier per MoE layer.
+        self._auto_clean_low_latency_buffer = False
         self.preserve_agrs_quantization = preserve_agrs_quantization
 
     def prepare_async(self, a1, topk_weights, topk_ids, num_experts, expert_map,
@@ -229,12 +245,26 @@ class HcuCTLLPrepareAndFinalize(DeepEPLLPrepareAndFinalize):
             a1 = a1 * topk_weights.to(a1.dtype)
             weights = torch.ones_like(topk_weights)
         ids = topk_ids if self.global_to_physical is None else self.global_to_physical[topk_ids]
-        if self.reset_before_dispatch:
+        clean_before_dispatch = self.reset_before_dispatch
+        if not clean_before_dispatch and getattr(
+            self, "_auto_clean_low_latency_buffer", False
+        ):
+            from hcu_vllm_das.qwen4.deepep_auto import claim_ll_buffer_cleanup
+
+            clean_before_dispatch = claim_ll_buffer_cleanup(self.buffer)
+        if clean_before_dispatch:
             # Emit even when the previous Python call used the same layout:
             # graph replay may transition between different captured layouts.
             self.buffer.clean_low_latency_buffer(
                 self.max_tokens_per_rank, a1.shape[1], num_experts,
                 quant_group_size=0, num_topk=ids.shape[1])
+            if os.environ.get("VLLM_HCU_DEEPEP_AUTO_TRACE", "0") == "1":
+                try:
+                    from hcu_vllm_das.qwen4.deepep_auto import trace_clean_hit
+
+                    trace_clean_hit(a1.device)
+                except Exception:
+                    pass
         received, counts, handle, _, hook = self.buffer.low_latency_dispatch(
             a1, ids, weights, self.max_tokens_per_rank, num_experts,
             quant_type=0 if self.preserve_agrs_quantization else 1,

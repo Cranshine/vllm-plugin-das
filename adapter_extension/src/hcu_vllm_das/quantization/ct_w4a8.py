@@ -39,8 +39,14 @@ def validate_topology(config, moe):
                 errors.append('DSpark AG-RS Graph requires native V41 TP1 DP/EP')
             else:
                 validate_graph_capacity(config, moe)
-    elif actual.all2all_backend not in ('deepep_high_throughput','deepep_low_latency'):
-        errors.append('fixed DeepEP HT/LL or owned DSpark AG-RS is required')
+    elif actual.all2all_backend not in ('deepep_high_throughput','deepep_low_latency','deepep_auto'):
+        errors.append('fixed DeepEP HT/LL, deepep_auto or owned DSpark AG-RS is required')
+    if actual.all2all_backend == 'deepep_auto':
+        from ..qwen4.deepep_auto import marker_from_config
+        if not marker_from_config(config):
+            errors.append('deepep_auto requires the HCU deepep_auto marker (--all2all-backend deepep_auto)')
+        if not config.model_config.enforce_eager and p.data_parallel_size <= 1:
+            errors.append('deepep_auto requires data_parallel_size > 1')
     if not actual.use_ep:
         errors.append('actual expert parallel ownership is required')
     from hcu_vllm_das.pcp_dspark_draft import moe_pcp_size
